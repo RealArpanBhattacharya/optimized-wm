@@ -110,7 +110,8 @@ def build_inputs(rt, split: str, i: int, n: int, spec: dict | None, hist: dict |
     return batch, h, comp, R
 
 
-def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_q, engine: str = "fused"):
+def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_q, engine: str = "fused",
+            engine_options: dict | None = None):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import torch
@@ -120,12 +121,13 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
         from sim._fastgen import graphs as GR
         t0 = time.time()
         rt = Runtime(Path(model_dir), Path(data_dir), "cuda")
+        options = {"h_cap": rt.h_cap, "B_max": b_local, "tf32": True, "pool_rows": _pool_rows(b_local)}
+        options.update(engine_options or {})
         if engine == "fused":                     # fused Triton blocks, pinned tile configs (AGENT.md fastgen stage 6)
             from sim._fastgen import fused_engine as FG
-            ge = FG.FusedGraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=b_local, tf32=True,
-                                     pool_rows=_pool_rows(b_local))
+            ge = FG.FusedGraphEngine(rt.model, rt.cb, **options)
         else:
-            ge = GR.GraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=b_local, tf32=True, pool_rows=_pool_rows(b_local))
+            ge = GR.GraphEngine(rt.model, rt.cb, **options)
         w = [ge.warmup(b_local, forced=False), ge.warmup(b_local, forced=True)]
         m = mem_gb()
         _log(f"worker {rank} ready in {time.time() - t0:.0f} s", m)
@@ -173,7 +175,7 @@ class FuturesService:
     """Start one worker per visible GPU (sequentially, so later workers reuse the compile cache)."""
 
     def __init__(self, model_dir: Path, data_dir: Path, n_gpu: int | None = None, k_max: int = 1000,
-                 engine: str = "fused"):
+                 engine: str = "fused", *, engine_options: dict | None = None):
         import torch
         import torch.multiprocessing as mp
         self.n_gpu = int(n_gpu or torch.cuda.device_count())
@@ -187,7 +189,7 @@ class FuturesService:
         _log(f"starting {self.n_gpu} worker(s) in parallel", mem_gb())
         for g in range(self.n_gpu):                # all at once: start-up = the slowest worker, not the sum
             p = ctx.Process(target=_worker, args=(g, str(model_dir), str(data_dir), self.b_local, self.req[g], self.resp,
-                                                  engine),
+                                                  engine, engine_options),
                             daemon=True)
             p.start()
             self.procs.append(p)

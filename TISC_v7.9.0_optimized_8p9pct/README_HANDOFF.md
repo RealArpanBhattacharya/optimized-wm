@@ -1,5 +1,8 @@
 # TISC inference optimization handoff
 
+This handoff describes the original pilot ZIP. See [the inference experiment](EXPERIMENT.md)
+for the candidate code and the live pilot comparison in this checkout.
+
 This directory is based on TISC source commit:
 
 `3feae57c29f1b31d9305db1cd38632fdd5c96d89`

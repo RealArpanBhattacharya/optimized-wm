@@ -11,11 +11,11 @@
   },
   "graphs.py": {
    "source": "src/tisc_traj/fastgen/graphs.py",
-   "sha256": "b668c88091fa751f094da03dddbce2647a5800a1fd5e2a6ecf71b7cb9751a115"
+   "sha256": "7389a7859b22e747cb1e66a78bce21e16c49cddb36990e0a7ffdc6061c56941a"
   },
   "kernels.py": {
    "source": "src/tisc_traj/fastgen/kernels.py",
-   "sha256": "a96dd979de155a66fe33249e30c1f2455b5ec75d82356d9b5df0ead3b67d0b9c"
+   "sha256": "1bac557d74d8456a6b53a71561b018f7935670ab097d9c94cf43029bcca6da25"
   },
   "sampling.py": {
    "source": "src/tisc_traj/fastgen/sampling.py",
@@ -23,11 +23,15 @@
   },
   "fused.py": {
    "source": "src/tisc_traj/fastgen/fused.py",
-   "sha256": "db3ce2c86133b5d946ae3d2eb139a9908445d385b7371a838f910f822fb2973c"
+   "sha256": "4835d1990a3d4f63b61309afc80345645d46f3aa1b82e5e53932784485c2fd12"
   },
   "fused_engine.py": {
    "source": "src/tisc_traj/fastgen/fused_engine.py",
-   "sha256": "4b1f4c896df6e7f153d4c35224f6bece828e36d786574010f782806ba19a3ec3"
+   "sha256": "507715dcc8b2b7fe7a4786a741aea8b7b5de0e82f698afea8cc4353eb5cf524f"
+  },
+  "fp8_projection.py": {
+   "source": "src/tisc_traj/fastgen/fp8_projection.py",
+   "sha256": "482cf3819881bb7fcc4511778d3260439a0693bf0a934b3f8997cad9ef3e1778"
   }
  },
  "assets": {
@@ -35,5 +39,6 @@
    "source": "src/tisc_traj/fastgen/fused_configs.json",
    "sha256": "ba4cb0610d71b71615b7216ffe1f8f8a64ae6e71454525f1103add4daab1e6f8"
   }
- }
+ },
+ "local_changes": "See EXPERIMENT.md for the runtime changes applied to this snapshot."
 }

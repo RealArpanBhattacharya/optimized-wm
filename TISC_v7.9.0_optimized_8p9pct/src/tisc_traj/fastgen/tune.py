@@ -324,7 +324,8 @@ def tune_dump(model_dir: Path, data_dir: Path, layouts=(250, 1000)) -> dict:
     return rep
 
 
-def tf_heads(model_dir: Path, data_dir: Path, max_plays: int | None = None) -> dict:
+def tf_heads(model_dir: Path, data_dir: Path, max_plays: int | None = None, *,
+             engine_options: dict | None = None, require_h100: bool = False) -> dict:
     """TEACHER-FORCED heads of the FUSED graph engine vs the fp32 exact engine on val: every play replayed
     through its whole true history (rows < T teacher-forced inside the graph) -> per-row ending
     distribution (unmasked) and event distribution (legality-masked, as generation samples it).
@@ -338,10 +339,13 @@ def tf_heads(model_dir: Path, data_dir: Path, max_plays: int | None = None) -> d
     from fastgen import validate as VA
     from sim._vendor import data as DA
     from sim._vendor import vocab as V
+    if require_h100 and torch.cuda.get_device_name(0) != "NVIDIA H100 80GB HBM3":
+        raise RuntimeError("paired validation requires NVIDIA H100 80GB HBM3")
     rt, env = BB.load(model_dir, data_dir)
     eng, fe = EN.Engine(rt.model, rt.cb), FA.FastEngine(rt.model, rt.cb)
     B_MAX = 128
-    ge = FG.FusedGraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=B_MAX, tf32=True, pool_rows=(B_MAX * 128, 64 * 245))
+    ge = FG.FusedGraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=B_MAX, tf32=True,
+                             pool_rows=(B_MAX * 128, 64 * 245), **(engine_options or {}))
     ds = rt.ds["val"]
     Ts = np.asarray(ds.T)
     idx = np.arange(len(ds)) if max_plays is None else np.arange(max_plays)

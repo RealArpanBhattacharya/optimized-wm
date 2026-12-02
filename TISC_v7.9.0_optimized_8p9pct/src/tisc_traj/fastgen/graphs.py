@@ -80,7 +80,7 @@ def _get_gather_kernel():
         import triton.language as tl
 
         @triton.jit
-        def _kv_gather_rows(src, dst, idx, NH, L, TS, TD, BLOCK: tl.constexpr):
+        def _kv_gather_rows(src, dst, idx, NH, L, TS, TD, START, BLOCK: tl.constexpr):
             pid0 = tl.program_id(0)
             pid1 = tl.program_id(1)
             i = pid0 // NH
@@ -90,8 +90,8 @@ def _get_gather_kernel():
             m = offs < L
             src_base = (s * NH + j) * TS
             dst_base = (i.to(tl.int64) * NH + j) * TD
-            v = tl.load(src + src_base + offs, mask=m)
-            tl.store(dst + dst_base + offs, v, mask=m)
+            v = tl.load(src + src_base + START + offs, mask=m)
+            tl.store(dst + dst_base + START + offs, v, mask=m)
 
         _GATHER_KERNEL = (_kv_gather_rows, triton)
     except Exception:
@@ -102,7 +102,7 @@ def _get_gather_kernel():
 class GraphEngine:
     def __init__(self, model, codebooks, *, h_cap: int, B_max: int = 1024, floor: int = 4,
                  pool_rows=(1024 * 128, 512 * 245), compile: bool = True, compile_mode: str | None = None,
-                 tf32: bool = False):
+                 tf32: bool = False, plain_rollouts: bool = False):
         import torch
         from .fast import FastEngine
         self.fe = fe = FastEngine(model, codebooks)
@@ -117,9 +117,11 @@ class GraphEngine:
         self.T_full = self.h_cap + self.P
         self.N, self.E, self.H, self.dh, self.d = fe.N, fe.E, fe.H, fe.dh, fe.d
         self.n_time = sum(w["time"] for w in fe.W)
-        dev, bf = self.dev, fe.bf
+        dev = self.dev
+        self.kv_dtype = self._kv_cache_dtype(fe.bf)
         self.pool_rows = tuple(int(p) for p in pool_rows)
-        self.pools = [[[torch.empty(pr * self.N * self.H * self.dh, device=dev, dtype=bf) for _ in range(2)]
+        self.pools = [[[torch.empty(pr * self.N * self.H * self.dh, device=dev, dtype=self.kv_dtype)
+                        for _ in range(2)]
                        for _ in range(self.n_time)] for pr in self.pool_rows]     # separate storages: no aliasing
         from importlib import import_module
         RL = import_module(type(m).__module__.rsplit(".", 1)[0] + ".relations")
@@ -161,6 +163,7 @@ class GraphEngine:
         from .kernels import register_ops
         register_ops()
         self.compiled = bool(compile)
+        self.plain_rollouts = bool(plain_rollouts)
         self.tf32 = bool(tf32)
         if tf32:
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -169,6 +172,9 @@ class GraphEngine:
         self.capture_s = 0.0
 
     # ------------------------------------------------------------------ buckets
+    def _kv_cache_dtype(self, default):
+        return default
+
     def _cache_views(self, b: int, pool: int):
         T = min(self.T_full, self.pool_rows[pool] // b)
         n = b * self.N * self.H * T * self.dh
@@ -201,10 +207,10 @@ class GraphEngine:
                 "bos": torch.zeros(b, dtype=torch.bool, device=dev),
                 "ident": torch.zeros(b, N, d, device=dev), "aux": torch.zeros(b, 2, d, device=dev)}
 
-    def bucket(self, b: int, pool: int, forced: bool):
+    def bucket(self, b: int, pool: int, forced: bool, *, plain: bool = False):
         """-> (graph, state, cache views, T_cap); captured on first use."""
         import torch
-        key = (b, pool, forced)
+        key = (b, pool, forced, True) if plain else (b, pool, forced)
         if key in self.graphs:
             return self.graphs[key]
         t0 = time.time()
@@ -216,11 +222,11 @@ class GraphEngine:
         s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s), torch.no_grad():
             for _ in range(2):
-                self._row(st, cache, b, forced)
+                self._row(st, cache, b, forced, plain)
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self.gpool), torch.no_grad():
-            self._row(st, cache, b, forced)
+            self._row(st, cache, b, forced, plain)
         torch.cuda.synchronize()
         self.graphs[key] = (g, st, cache, T)
         self.capture_s += time.time() - t0
@@ -233,8 +239,8 @@ class GraphEngine:
             return self.pre
         st = self._new_state(1)
         T = self.P + 1
-        cache = [(torch.zeros(self.N, self.H, T, self.dh, device=self.dev, dtype=self.fe.bf),
-                  torch.zeros(self.N, self.H, T, self.dh, device=self.dev, dtype=self.fe.bf)) if w["time"] else None
+        cache = [(torch.zeros(self.N, self.H, T, self.dh, device=self.dev, dtype=self.kv_dtype),
+                  torch.zeros(self.N, self.H, T, self.dh, device=self.dev, dtype=self.kv_dtype)) if w["time"] else None
                  for w in self.fe.W]
 
         def body():
@@ -325,10 +331,10 @@ class GraphEngine:
         x1, x2 = x[..., 0::2], x[..., 1::2]
         return torch.stack([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1).flatten(-2).to(self.fe.bf)
 
-    def _row(self, st, cache, b: int, forced: bool):
+    def _row(self, st, cache, b: int, forced: bool, plain: bool = False):
         """One graphed row = the compiled pure part (`_core`) + an eager epilogue of in-place writes."""
         import torch
-        c = self._core_fn(st, cache, forced)
+        c = self._core_fn(st, cache, forced, plain)
         o = self.out
         gid, rr, alive = st["gid"], self.s_r.expand(b), st["alive"]
         o["pos"].index_put_((gid, rr + 1), c["new_pos"])
@@ -353,7 +359,7 @@ class GraphEngine:
         st["bos"].zero_()
         del alive
 
-    def _core(self, st, cache, forced: bool) -> dict:
+    def _core(self, st, cache, forced: bool, plain: bool = False) -> dict:
         import torch
         fe, eng, V = self.fe, self.eng, self.V
         E = self.E
@@ -381,8 +387,9 @@ class GraphEngine:
         evm = self.t_ev_mask.index_select(0, r)[0]
         le = hd["event"].masked_fill(~evm[cur], float("-inf"))
         ev = _icdf(le, _uniforms_t(self.s_seed, st["sid"], r, fe.streams_ev)[:, 0], self.s_invt)
-        f_ev = self.t_f_ev.index_select(0, r)
-        ev = torch.where(f_ev >= 0, f_ev.expand_as(ev), ev)
+        if not plain:
+            f_ev = self.t_f_ev.index_select(0, r)
+            ev = torch.where(f_ev >= 0, f_ev.expand_as(ev), ev)
         resid = None
         if forced:
             fm = self.t_f_mask.index_select(0, r)
@@ -395,14 +402,15 @@ class GraphEngine:
             resid = torch.where(fm, torch.linalg.norm(fpos - tgt, dim=-1), torch.full_like(fpos[..., 0], float("nan")))
         ph_next = self.trans[cur, ev]
         ok = torch.ones(b, E, dtype=torch.bool, device=self.dev)
-        gid = st["gid"]
         rr = r.expand(b)
-        rep = r < self.s_R
-        tok = torch.where(rep, self.h["tokens"][gid, rr], tok)
-        ok = torch.where(rep, self.h["ok"][gid, rr], ok)
-        emit_pos = torch.where(rep.view(1, 1, 1), self.h["pos"][gid, rr + 1], emit_pos)
-        ev = torch.where(rep, self.h["event"][gid, rr], ev)
-        ph_next = torch.where(rep, self.h["phase"][gid, rr + 1], ph_next)
+        if not plain:
+            gid = st["gid"]
+            rep = r < self.s_R
+            tok = torch.where(rep, self.h["tokens"][gid, rr], tok)
+            ok = torch.where(rep, self.h["ok"][gid, rr], ok)
+            emit_pos = torch.where(rep.view(1, 1, 1), self.h["pos"][gid, rr + 1], emit_pos)
+            ev = torch.where(rep, self.h["event"][gid, rr], ev)
+            ph_next = torch.where(rep, self.h["phase"][gid, rr + 1], ph_next)
         erow = {"emit_tokens": tok, "emit_ok": ok, "emit_filled": torch.ones_like(ok), "emit_pos": emit_pos,
                 "emit_event": ev, "emit_phase": ph_next,
                 "emit_phase_filled": torch.ones(b, dtype=torch.bool, device=self.dev)}
@@ -412,7 +420,9 @@ class GraphEngine:
         tlm = tl.masked_fill(~tm[ph_next], float("-inf"))
         term = _icdf(tlm, _uniforms_t(self.s_seed, st["sid"], r, fe.streams_term)[:, 0], self.s_invt)
         alive = st["alive"]
-        fired = alive & (term > 0) & ~rep
+        fired = alive & (term > 0)
+        if not plain:
+            fired = fired & ~rep
         a1 = alive.view(b, 1)
         alive_next = alive & ~fired
         out = {"new_pos": torch.where(alive.view(b, 1, 1), emit_pos, pos_now),
@@ -425,7 +435,8 @@ class GraphEngine:
                "tok": tok, "ok": ok, "ev": ev, "cur_next": torch.where(alive_next, ph_next, cur),
                "alive_next": alive_next}
         if resid is not None:
-            resid = torch.where(rep, torch.full_like(resid, float("nan")), resid)
+            if not plain:
+                resid = torch.where(rep, torch.full_like(resid, float("nan")), resid)
             out["resid"] = torch.where(a1, resid, torch.full_like(resid, float("nan")))
         return out
 
@@ -448,16 +459,32 @@ class GraphEngine:
         self.t_f_ev.fill_(-1)
         return False
 
+    def _select_shared_prefix(self, shared: bool) -> bool:
+        return False
+
+    def _prefill_unshared(self, cache, pt, pok, ppos, ctx, constants, batch_size):
+        import torch
+        fe, V, dev = self.fe, self.V, self.dev
+        start = torch.full((batch_size,), V.PHASE_START, dtype=torch.long, device=dev)
+        none = torch.full((batch_size,), V.EVENT_NONE, dtype=torch.long, device=dev)
+        for k in range(self.P):
+            row = {"tokens_prev": pt[:, k - 1] if k else torch.zeros_like(pt[:, 0]),
+                   "prev_ok": pok[:, k - 1] if k else torch.zeros_like(pok[:, 0]),
+                   "pos_now": ppos[:, k], "pos_prev": ppos[:, max(k - 1, 0)],
+                   "pos_prev2": ppos[:, max(k - 2, 0)], "ctx": ctx, "phase_now": start, "event_prev": none}
+            fe.trunk(fe.grid_input(row, constants, k), cache, k, batch_size)
+
     def warmup(self, B0: int, forced: bool = False) -> float:
         """Capture every bucket graph a B0-sample query can visit -- (B0, pool 0) and every ladder size
         below B0 (>= floor) in both pools -- so capture time is excluded from query latency."""
         t0 = time.time()
         self._prefix_graph()
-        self.bucket(B0, 0, forced)
+        plain = self.plain_rollouts and not forced
+        self.bucket(B0, 0, forced, plain=plain)
         for b in _ladder_below(self.floor, B0):
             for pool in (0, 1):
                 if self.pool_rows[pool] // b > self.P:
-                    self.bucket(b, pool, forced)
+                    self.bucket(b, pool, forced, plain=plain)
                     self._fresh_state(b)
         _get_gather_kernel()
         return time.time() - t0
@@ -486,6 +513,8 @@ class GraphEngine:
             from sim import legality as LG
             legal_terminals = LG.legal_terminals()
         forced = self._load_tables(force, legal_terminals)
+        plain = (self.plain_rollouts and not forced and hist is None
+                 and (force is None or not bool((self.t_f_ev >= 0).any())))
         self.s_seed.fill_(int(seed) & ((1 << 63) - 1))
         self.s_invt.fill_(1.0 / max(temperature, 1e-6))
         if sample_id is None:
@@ -501,11 +530,12 @@ class GraphEngine:
         if getattr(m, "player_in", None) is not None:
             player = {kk: batch[kk].to(dev) for kk in ("player_row", "player_feat", "player_pos") if kk in batch}
         shared_pre = _is_shared(batch, None)
+        separate_prefix = self._select_shared_prefix(shared_pre)
         b_pre = 1 if shared_pre else B0
         K = eng.consts(role_id[:b_pre], side_id[:b_pre], ctx[:b_pre],
                        None if player is None else {k: v[:b_pre] for k, v in player.items()})
 
-        g, st, cache, T_cap = self.bucket(B0, 0, forced)
+        g, st, cache, T_cap = self.bucket(B0, 0, forced, plain=plain)
         b, pool = B0, 0
         st["ident"].copy_(K["ident"].expand(B0, -1, -1))
         st["aux"].copy_(K["aux"].expand(B0, -1, -1))
@@ -546,18 +576,12 @@ class GraphEngine:
                 pst["bos"].fill_(k == 0)
                 self.s_n.fill_(k)
                 pg.replay()
-            for (Kc, Vc), (K1, V1) in ((a, c) for a, c in zip(cache, c_pre) if a is not None):
-                Kc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = K1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
-                Vc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = V1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
+            if not separate_prefix:
+                for (Kc, Vc), (K1, V1) in ((a, c) for a, c in zip(cache, c_pre) if a is not None):
+                    Kc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = K1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
+                    Vc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = V1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
         else:
-            start = torch.full((B0,), V.PHASE_START, dtype=torch.long, device=dev)
-            none = torch.full((B0,), V.EVENT_NONE, dtype=torch.long, device=dev)
-            for k in range(P):
-                row = {"tokens_prev": pt[:, k - 1] if k else torch.zeros_like(pt[:, 0]),
-                       "prev_ok": pok[:, k - 1] if k else torch.zeros_like(pok[:, 0]),
-                       "pos_now": ppos[:, k], "pos_prev": ppos[:, max(k - 1, 0)],
-                       "pos_prev2": ppos[:, max(k - 2, 0)], "ctx": ctx, "phase_now": start, "event_prev": none}
-                fe.trunk(fe.grid_input(row, K, k), cache, k, B0)
+            self._prefill_unshared(cache, pt, pok, ppos, ctx, K, B0)
         st["prev_tok"].copy_(pt[:, P - 1].expand(B0, -1))
         st["prev_ok"].copy_(pok[:, P - 1].expand(B0, -1))
         st["pos_now"].copy_(o["pos"][:B0, 0])
@@ -585,7 +609,8 @@ class GraphEngine:
                     break
                 nb = _bucket_at_least(n_alive, self.floor)
                 if nb < b:
-                    g, st, cache, T_cap, b, pool = self._compact(st, cache, b, pool, nb, P + r, forced)
+                    g, st, cache, T_cap, b, pool = self._compact(
+                        st, cache, b, pool, nb, P + r, forced, first_row=P if separate_prefix else 0, plain=plain)
                     log.append((r, b))
         self._finish(st, B0)
         res = {k: v[:B0] for k, v in o.items()}
@@ -606,8 +631,8 @@ class GraphEngine:
             self._fresh[nb] = f
         return f
 
-    def _gather_kv(self, x, x2, idx, b, nb, c, n_rows):
-        """x2[:c, :, :, :n_rows] = x[idx, :, :, :n_rows] (per sample view [s, N, H, T, dh]) in one pass."""
+    def _gather_kv(self, x, x2, idx, b, nb, c, n_rows, first_row=0):
+        """Copy the live samples' private KV rows in one pass."""
         N, H, dh = self.N, self.H, self.dh
         T = x.shape[2]
         T2_ = x2.shape[2]
@@ -615,20 +640,21 @@ class GraphEngine:
         if kern is not None and x.is_cuda and x.is_contiguous() and x2.is_contiguous():
             fn, triton = kern
             NH = N * H
-            L = n_rows * dh
+            L = (n_rows - first_row) * dh
             BLOCK = 1024
             grid = (c * NH, triton.cdiv(L, BLOCK))
-            fn[grid](x, x2, idx, NH, L, T * dh, T2_ * dh, BLOCK=BLOCK, num_warps=4)
+            fn[grid](x, x2, idx, NH, L, T * dh, T2_ * dh, first_row * dh, BLOCK=BLOCK, num_warps=4)
             return
-        x2.view(nb, N, H, T2_, dh)[:c, :, :, :n_rows] = x.view(b, N, H, T, dh)[idx, :, :, :n_rows]
+        rows = slice(first_row, n_rows)
+        x2.view(nb, N, H, T2_, dh)[:c, :, :, rows] = x.view(b, N, H, T, dh)[idx, :, :, rows]
 
-    def _compact(self, st, cache, b, pool, nb, n_rows, forced):
+    def _compact(self, st, cache, b, pool, nb, n_rows, forced, *, first_row=0, plain=False):
         import torch
         idx = torch.nonzero(st["alive"], as_tuple=True)[0]
         c = int(idx.numel())
         self._writeback(st)
         npool = pool ^ 1
-        g2, st2, cache2, T2 = self.bucket(nb, npool, forced)
+        g2, st2, cache2, T2 = self.bucket(nb, npool, forced, plain=plain)
         if n_rows >= T2:
             raise RuntimeError(f"KV capacity: bucket {nb} holds {T2} rows, need {n_rows}")
         fresh = self._fresh_state(nb)
@@ -641,7 +667,9 @@ class GraphEngine:
             if a is None:
                 continue
             for x, x2 in zip(a, a2):
-                self._gather_kv(x, x2, idx, b, nb, c, n_rows)
+                if x.element_size() == 1:
+                    x, x2 = x.view(torch.uint8), x2.view(torch.uint8)
+                self._gather_kv(x, x2, idx, b, nb, c, n_rows, first_row)
         return g2, st2, cache2, T2, nb, npool
 
     def _writeback(self, st):

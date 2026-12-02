@@ -32,7 +32,8 @@ def _pool_rows(b: int) -> tuple[int, int]:
     return (p * 128, max(4, p // 2) * 245)
 
 
-def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_q, engine: str = "graph"):
+def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_q, engine: str = "graph",
+            engine_options: dict | None = None, require_h100: bool = False):
     import sys
     sys.path.insert(0, "/root")
     import torch
@@ -42,13 +43,17 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
         from fastgen import graphs as GR
         from fastgen import parity as PY
         t0 = time.time()
+        gpu = torch.cuda.get_device_name(rank)
+        if require_h100 and gpu != "NVIDIA H100 80GB HBM3":
+            raise RuntimeError(f"paired timing requires NVIDIA H100 80GB HBM3, got {gpu}")
         rt, env = BB.load(Path(model_dir), Path(data_dir))
+        options = {"h_cap": rt.h_cap, "B_max": b_local, "tf32": True, "pool_rows": _pool_rows(b_local)}
+        options.update(engine_options or {})
         if engine == "fused":
             from fastgen import fused_engine as FG
-            ge = FG.FusedGraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=b_local, tf32=True,
-                                     pool_rows=_pool_rows(b_local))
+            ge = FG.FusedGraphEngine(rt.model, rt.cb, **options)
         else:
-            ge = GR.GraphEngine(rt.model, rt.cb, h_cap=rt.h_cap, B_max=b_local, tf32=True, pool_rows=_pool_rows(b_local))
+            ge = GR.GraphEngine(rt.model, rt.cb, **options)
         w_un = ge.warmup(b_local, forced=False)
         w_fo = ge.warmup(b_local, forced=True)
         resp_q.put({"ready": rank, "env": env, "load_compile_s": round(time.time() - t0, 1),
@@ -90,7 +95,8 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
 
 
 class MultiGPU:
-    def __init__(self, model_dir: Path, data_dir: Path, n_gpu: int, n_total: int = 1000, engine: str = "graph"):
+    def __init__(self, model_dir: Path, data_dir: Path, n_gpu: int, n_total: int = 1000, engine: str = "graph",
+                 *, engine_options: dict | None = None, require_h100: bool = False):
         import torch.multiprocessing as mp
         ctx = mp.get_context("spawn")
         self.n_gpu, self.n_total = n_gpu, n_total
@@ -100,8 +106,8 @@ class MultiGPU:
         self.resp = ctx.Queue()
         self.procs, self.ready = [], []
         for g in range(n_gpu):                     # sequential: later workers hit the Inductor cache
-            p = ctx.Process(target=_worker, args=(g, str(model_dir), str(data_dir), b_local, self.req[g], self.resp, engine),
-                            daemon=True)
+            p = ctx.Process(target=_worker, args=(g, str(model_dir), str(data_dir), b_local, self.req[g], self.resp,
+                                                 engine, engine_options, require_h100), daemon=True)
             p.start()
             self.procs.append(p)
             r = self.resp.get()
@@ -134,12 +140,14 @@ class MultiGPU:
 
 
 def run(model_dir: Path, data_dir: Path, n_gpu: int, ids: list[int], n: int = 1000, engine: str = "graph",
-        seed_sets: tuple = (7,), checks: bool = True, variants: bool = True) -> dict:
+        seed_sets: tuple = (7,), checks: bool = True, variants: bool = True,
+        engine_options: dict | None = None, require_h100: bool = False) -> dict:
     """Latency of 1,000-future queries on n_gpu GPUs for every play in `ids` (+ variants), the futures'
     summaries for the distribution gate, and the forcing checks on GPU 0's engine."""
     from fastgen import stats as ST
     t0 = time.time()
-    mg = MultiGPU(model_dir, data_dir, n_gpu, n, engine=engine)
+    mg = MultiGPU(model_dir, data_dir, n_gpu, n, engine=engine,
+                  engine_options=engine_options, require_h100=require_h100)
     rep = {"n_gpu": n_gpu, "engine": engine, "shards": mg.shards, "ready": mg.ready, "startup_s": round(time.time() - t0, 1)}
     mg.query(ids[0], seed=1)                                   # one warm query (lazy buckets, allocator)
     rep["by_seed_set"] = {}

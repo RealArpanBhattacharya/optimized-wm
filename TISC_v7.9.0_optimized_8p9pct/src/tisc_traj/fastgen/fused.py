@@ -58,18 +58,19 @@ def _build():
     @triton.jit
     def norm_gemm(X, WN, W, Y, M, eps, sxm, sym,
                   K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                  SWIGLU: tl.constexpr):
+                  SWIGLU: tl.constexpr, PRENORM: tl.constexpr):
         """Y = (rmsnorm(X) * WN).bf16 @ W^T. X fp32 [M, K], W bf16 [N, K].
         SWIGLU: W rows interleaved (2j = gate j, 2j+1 = up j) -> Y [M, N/2] = silu(gate) * up."""
         pm, pn = tl.program_id(0), tl.program_id(1)
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
-        ss = tl.zeros([BM], tl.float32)
-        for k0 in tl.static_range(0, K, BK):
-            rk = k0 + tl.arange(0, BK)
-            x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & (rk < K)[None, :], other=0.0)
-            ss += tl.sum(x * x, 1)
-        r = 1.0 / tl.sqrt(ss / K + eps)
+        if not PRENORM:
+            ss = tl.zeros([BM], tl.float32)
+            for k0 in tl.static_range(0, K, BK):
+                rk = k0 + tl.arange(0, BK)
+                x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & (rk < K)[None, :], other=0.0)
+                ss += tl.sum(x * x, 1)
+            r = 1.0 / tl.sqrt(ss / K + eps)
         rn = pn * BN + tl.arange(0, BN)
         mn = rn < N
         acc = tl.zeros([BM, BN], tl.float32)
@@ -77,8 +78,11 @@ def _build():
             rk = k0 + tl.arange(0, BK)
             mk = rk < K
             x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
-            wn = tl.load(WN + rk, mask=mk, other=0.0)
-            a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
+            if PRENORM:
+                a = x
+            else:
+                wn = tl.load(WN + rk, mask=mk, other=0.0)
+                a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
             w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None] & mn[None, :], other=0.0)
             acc = tl.dot(a, w, acc)
         if SWIGLU:
@@ -115,7 +119,7 @@ def _build():
     def qkv(X, WN, W, QN, KN, COS, SIN, NPTR, Q, KO, VO, M, eps, qk_eps, sxm,
             sqm, sqh, skm, skh, skt, svm, svh, svt,
             K: tl.constexpr, H: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
-            ROPE: tl.constexpr):
+            ROPE: tl.constexpr, PRENORM: tl.constexpr):
         """One (row block, output head tile): which = q / k / v of head h. rmsnorm(X) @ W^T, then for q / k
         a per-head RMSNorm (QN / KN) and, if ROPE, the rotary embedding at row n (interleaved pairs);
         q -> Q [M, H, D]; k / v -> KO / VO at time index n (cache, ROPE) or [M, H, D] (space)."""
@@ -124,12 +128,13 @@ def _build():
         h = pt % H
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
-        ss = tl.zeros([BM], tl.float32)
-        for k0 in tl.static_range(0, K, BK):
-            rk = k0 + tl.arange(0, BK)
-            x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & (rk < K)[None, :], other=0.0)
-            ss += tl.sum(x * x, 1)
-        r = 1.0 / tl.sqrt(ss / K + eps)
+        if not PRENORM:
+            ss = tl.zeros([BM], tl.float32)
+            for k0 in tl.static_range(0, K, BK):
+                rk = k0 + tl.arange(0, BK)
+                x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & (rk < K)[None, :], other=0.0)
+                ss += tl.sum(x * x, 1)
+            r = 1.0 / tl.sqrt(ss / K + eps)
         rd = tl.arange(0, D)
         rn = pt * D + rd
         acc = tl.zeros([BM, D], tl.float32)
@@ -137,8 +142,11 @@ def _build():
             rk = k0 + tl.arange(0, BK)
             mk = rk < K
             x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
-            wn = tl.load(WN + rk, mask=mk, other=0.0)
-            a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
+            if PRENORM:
+                a = x
+            else:
+                wn = tl.load(WN + rk, mask=mk, other=0.0)
+                a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
             w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None], other=0.0)
             acc = tl.dot(a, w, acc)
         n = tl.load(NPTR)
@@ -158,9 +166,17 @@ def _build():
         if which == 0:
             tl.store(Q + rm[:, None] * sqm + h * sqh + rd[None, :], out, mask=mm[:, None])
         elif which == 1:
-            tl.store(KO + rm[:, None] * skm + h * skh + n * skt + rd[None, :], out, mask=mm[:, None])
+            if KO.dtype.element_ty == tl.float8e4nv:
+                key = tl.clamp(out.to(tl.float32), -448., 448.).to(tl.float8e4nv)
+            else:
+                key = out
+            tl.store(KO + rm[:, None] * skm + h * skh + n * skt + rd[None, :], key, mask=mm[:, None])
         else:
-            tl.store(VO + rm[:, None] * svm + h * svh + n * svt + rd[None, :], out, mask=mm[:, None])
+            if VO.dtype.element_ty == tl.float8e4nv:
+                value = tl.clamp(out.to(tl.float32), -448., 448.).to(tl.float8e4nv)
+            else:
+                value = out
+            tl.store(VO + rm[:, None] * svm + h * svh + n * svt + rd[None, :], value, mask=mm[:, None])
 
     @triton.jit
     def space_attn(Q, KK, VV, MASK, O, sqm, sqh, NS: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
@@ -242,13 +258,14 @@ def _k():
 
 
 # ------------------------------------------------------------------ python launchers
-def norm_gemm(x, wn, eps: float, W, swiglu: bool = False):
+def norm_gemm(x, wn, eps: float, W, swiglu: bool = False, *, prenorm: bool = False):
     import torch
     M, K = x.shape
     N = W.shape[0]
     y = torch.empty(M, N // 2 if swiglu else N, device=x.device, dtype=torch.bfloat16)
     _launch("norm_gemm", lambda m: (triton_cdiv(M, m["BM"]), triton_cdiv(N, m["BN"])),
-            (x, wn, W, y, M, eps, x.stride(0), y.stride(0)), (M, N, K, int(swiglu)), K=K, N=N, SWIGLU=swiglu)
+            (x, wn, W, y, M, eps, x.stride(0), y.stride(0)), (M, N, K, int(swiglu)),
+            K=K, N=N, SWIGLU=swiglu, PRENORM=prenorm)
     return y
 
 
@@ -262,7 +279,8 @@ def gemm_add(a, W, r, out=None):
     return out
 
 
-def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, Kc=None, Vc=None):
+def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, Kc=None, Vc=None, *,
+        prenorm: bool = False):
     """-> q [M, H, D]; and k, v either written into the time cache at row n (Kc / Vc [M, H, T, D], ROPE)
     or returned [M, H, D] (space)."""
     import torch
@@ -283,7 +301,8 @@ def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, K
         cos = sin = q                                   # unused (ROPE False)
     _launch("qkv", lambda m: (triton_cdiv(M, m["BM"]), 3 * H),
             (x, wn, W, qn, kn, cos, sin, n_ptr, q, ko, vo, M, eps, qk_eps, x.stride(0),
-             q.stride(0), q.stride(1), skm, skh, skt, svm, svh, svt), (M, int(rope)), K=K, H=H, D=D, ROPE=rope)
+             q.stride(0), q.stride(1), skm, skh, skt, svm, svh, svt), (M, int(rope)),
+            K=K, H=H, D=D, ROPE=rope, PRENORM=prenorm)
     return (q, None, None) if rope else (q, ko, vo)
 
 
@@ -311,12 +330,12 @@ def register_ops():
     lib = "fastgen"
 
     @torch.library.custom_op(f"{lib}::f_norm_gemm", mutates_args=(),
-                             schema="(Tensor x, Tensor wn, float eps, Tensor W, bool swiglu) -> Tensor")
-    def _ng(x, wn, eps, W, swiglu):
-        return norm_gemm(x, wn, eps, W, swiglu)
+                             schema="(Tensor x, Tensor wn, float eps, Tensor W, bool swiglu, bool prenorm=False) -> Tensor")
+    def _ng(x, wn, eps, W, swiglu, prenorm=False):
+        return norm_gemm(x, wn, eps, W, swiglu, prenorm=prenorm)
 
     @_ng.register_fake
-    def _(x, wn, eps, W, swiglu):
+    def _(x, wn, eps, W, swiglu, prenorm=False):
         return x.new_empty(x.shape[0], W.shape[0] // 2 if swiglu else W.shape[0], dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_gemm_add", mutates_args=(),
@@ -330,22 +349,23 @@ def register_ops():
 
     @torch.library.custom_op(f"{lib}::f_qkv_time", mutates_args=("Kc", "Vc"),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
-                                    "int H, Tensor cos, Tensor sin, Tensor n, Tensor(a!) Kc, Tensor(b!) Vc) -> Tensor")
-    def _qt(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc):
-        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc)[0]
+                                    "int H, Tensor cos, Tensor sin, Tensor n, Tensor(a!) Kc, Tensor(b!) Vc, "
+                                    "bool prenorm=False) -> Tensor")
+    def _qt(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False):
+        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=prenorm)[0]
 
     @_qt.register_fake
-    def _(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc):
+    def _(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False):
         return x.new_empty(x.shape[0], H, W.shape[0] // (3 * H), dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_qkv_space", mutates_args=(),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
-                                    "int H) -> (Tensor, Tensor, Tensor)")
-    def _qs(x, wn, eps, W, qn, kn, qk_eps, H):
-        return qkv(x, wn, eps, W, qn, kn, qk_eps, H)
+                                    "int H, bool prenorm=False) -> (Tensor, Tensor, Tensor)")
+    def _qs(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False):
+        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=prenorm)
 
     @_qs.register_fake
-    def _(x, wn, eps, W, qn, kn, qk_eps, H):
+    def _(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False):
         D = W.shape[0] // (3 * H)
         e = lambda: x.new_empty(x.shape[0], H, D, dtype=torch.bfloat16)  # noqa: E731
         return e(), e(), e()
@@ -358,6 +378,17 @@ def register_ops():
 
     @_at.register_fake
     def _(q, Kc, Vc, n):
+        return torch.empty_like(q)
+
+    @torch.library.custom_op(f"{lib}::f_attend_shared", mutates_args=(),
+                             schema="(Tensor q, Tensor Kc, Tensor Vc, Tensor n, Tensor pk, Tensor pv, "
+                                    "Tensor prefix_rows) -> Tensor")
+    def _ats(q, Kc, Vc, n, pk, pv, prefix_rows):
+        from .kernels import decode_attention
+        return decode_attention(q, Kc, Vc, n, prefix=(pk, pv), prefix_rows=prefix_rows)
+
+    @_ats.register_fake
+    def _(q, Kc, Vc, n, pk, pv, prefix_rows):
         return torch.empty_like(q)
 
     @torch.library.custom_op(f"{lib}::f_space_attn", mutates_args=(),

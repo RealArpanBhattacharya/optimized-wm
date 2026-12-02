@@ -561,6 +561,83 @@ def stage6_regular(model: str = "v7.9.0", tf: bool = True):
         print("tf_heads   ", "PASS" if th.get("pass") else "FAIL", th.get("kl"), th.get("fused_vs_exact_rel"), th.get("error", ""))
 
 
+@app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
+def stage6_experiment_arm(model: str, ids: list[int], options: dict) -> dict:
+    import sys
+    sys.path.insert(0, "/root")
+    from fastgen import multigpu as MG
+
+    return _safe(MG.run, *_paths(model), n_gpu=1, ids=ids, engine="fused", seed_sets=(44,),
+                 checks=True, variants=False, engine_options=options, require_h100=True)
+
+
+@app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
+def stage6_experiment_tf(model: str, options: dict) -> dict:
+    import sys
+    sys.path.insert(0, "/root")
+    from fastgen import tune as TU
+
+    return _safe(TU.tf_heads, *_paths(model), engine_options=options, require_h100=True)
+
+
+@app.local_entrypoint()
+def stage6_experiment(model: str = "v7.9.0", projection: str = "triton-prenorm", kv_cache: str = "bf16",
+                      shared_prefix: bool = True, plain_rollouts: bool = True, repeats: int = 2):
+    """Pair a candidate with the supplied 8.9% pilot on the existing single-H100 acceptance workload."""
+    from statistics import mean
+
+    if projection not in {"triton", "triton-prenorm", "cublas-ffn", "cublas", "fp8"}:
+        raise ValueError(f"unknown projection backend: {projection!r}")
+    if kv_cache not in {"bf16", "fp8"} or repeats < 1:
+        raise ValueError("choose a bf16 or fp8 KV cache and at least one paired repeat")
+    options = {"projection_backend": projection, "kv_cache": kv_cache,
+               "shared_prefix": shared_prefix, "plain_rollouts": plain_rollouts}
+    ST = _load_stats()
+    ref = json.loads((RESULTS / f"ref_exact_{model}.json").read_text())
+    ids = ref["play_ids"]
+    if len(ids) != 40 or len(set(ids)) != 40 or ref["n"] != 1000:
+        raise ValueError("the paired experiment requires the 40-play, 1,000-future reference")
+    by_i = {p["i"]: p for p in ref["plays"]}
+    pairs = []
+    out = RESULTS / f"experiment_{model}_{projection}_{kv_cache}_{time.time_ns()}.json"
+    report = {"model": model, "n_futures": 1000, "play_ids": ids, "seed_set": 44,
+              "candidate_options": options, "target_s": 0.49, "pairs": pairs}
+
+    for i in range(repeats):
+        order = ("pilot", "candidate") if i % 2 == 0 else ("candidate", "pilot")
+        pair = {"order": order}
+        pairs.append(pair)
+        for label in order:
+            result = stage6_experiment_arm.remote(model, ids, options if label == "candidate" else {})
+            pair[label] = result
+            if "error" in result:
+                out.write_text(json.dumps(report, indent=1))
+                raise RuntimeError(f"{label} failed in pair {i + 1}\n{result['error']}")
+            plays = [{"i": p["i"], "R1": by_i[p["i"]]["R1"], "R2": by_i[p["i"]]["R2"], "C": p["summary"]}
+                     for p in result["plays"]]
+            result["gate_v2"] = ST.gate_v2(plays)
+            print(f"pair {i + 1} {label} mean {result['wall_1000']['mean']:.3f} s, "
+                  f"gate_v2 {result['gate_v2']['all_pass']}, part_c {result['checks'].get('all_ok', False)}")
+            out.write_text(json.dumps(report, indent=1))
+
+    report["tf_heads"] = stage6_experiment_tf.remote(model, options)
+    tf = report["tf_heads"]
+    print(f"tf_heads {tf.get('pass', False)}", tf.get("kl", {}), tf.get("error", ""))
+    pilot_s = mean(pair["pilot"]["wall_1000"]["mean"] for pair in pairs)
+    candidate_s = mean(pair["candidate"]["wall_1000"]["mean"] for pair in pairs)
+    rollout_checks = all(pair[label]["gate_v2"]["all_pass"] and pair[label]["checks"].get("all_ok", False)
+                         for pair in pairs for label in ("pilot", "candidate"))
+    quality_pass = rollout_checks and tf.get("pass", False) and tf.get("n_plays") == N_VAL
+    report["summary"] = {"pilot_mean_s": pilot_s, "candidate_mean_s": candidate_s,
+                         "reduction_vs_pilot": 1.0 - candidate_s / pilot_s, "quality_pass": quality_pass,
+                         "target_pass": quality_pass and candidate_s <= report["target_s"]}
+    out.write_text(json.dumps(report, indent=1))
+    print(json.dumps(report["summary"], indent=1))
+    print(f"wrote {out}")
+    if not quality_pass:
+        raise RuntimeError("one or more required quality checks failed or did not complete")
+
+
 EXAMPLE_PLAY, EXAMPLE_SEED_SET = 2913, 44   # 2913: acceptance wall 0.996 s (= the 40-play mean), mean length 52.0 (= median)
 
 

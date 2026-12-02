@@ -19,11 +19,23 @@ in each arm. All timed GPUs were H100 80 GB HBM3.
 | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
 | BF16, pre-normalized projections | 1 | 0.894 s | 0.720 s | 0.838 s | Pass | Pass | Pass |
 | BF16, pipelined projections and stable KV | 1 | 0.895 s | 0.627 s | 0.727 s | Pass | Pass | Pass |
+| Pipelined BF16 projections and FP8 KV | 1 | 0.882 s | 0.581 s | 0.661 s | Pass | Pass | Pass |
+| Tuned BF16 projections, FP8 KV, fused sampling | 1 | 0.901 s | 0.561 s | 0.642 s | Pass | Pass | Pass |
+| BF16 pipeline and stable KV, sharded 500 + 500 | 2 | 0.473 s | 0.373 s | 0.437 s | Pass | Pass | Pass |
 
 In the BF16 pipelined run, generated rows increased from 2.035 million to
 2.047 million and latency fell by 29.9%. The teacher-forced check scored all
 3,009 validation plays. The pilot and candidate generate independently
 with the same seed policy.
+
+The tuned configuration reduced mean latency by 37.8% and came within 71 ms
+of the 0.490 s single-H100 target. The two-H100 candidate reduced mean latency
+by 21.0% against its two-H100 pilot and reached the absolute 0.490 s target.
+
+FP8 KV passed history replay when ordinary rollouts and history replay used the
+same graph path. The FP8 projection and KV combination took 1.124 s and
+failed distribution and history replay. FP16 residuals with FP8 KV took 0.553 s
+and also failed both checks.
 
 ## Runtime changes
 
@@ -70,7 +82,24 @@ modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
   --projection triton-pipeline --stable-kv --fine-buckets
 ```
 
-To measure either FP8 change independently and then both together:
+The passing FP8 KV configuration uses the full graph for ordinary rollouts
+and history replay:
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --projection triton-pipeline --kv-cache fp8 --stable-kv --fine-buckets --no-plain-rollouts
+```
+
+The fastest passing single-H100 configuration adds the measured projection
+tiles and fused token sampling:
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --projection triton-tuned --kv-cache fp8 --stable-kv --fine-buckets \
+  --no-plain-rollouts --fused-sampling
+```
+
+To isolate the original FP8 precision experiments:
 
 ```bash
 modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment --kv-cache fp8
@@ -94,6 +123,11 @@ a paired mean at or below 0.490 s.
 
 `--gpus 2` measures two H100s with 500 futures per GPU and uses both
 responses in the timed query. Its paired control also uses two H100s.
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --gpus 2 --projection triton-pipeline --stable-kv --fine-buckets --no-plain-rollouts
+```
 
 The bundled demo server accepts the candidate as
 `FuturesService(..., engine_options={"projection_backend": "triton-prenorm", "shared_prefix": True, "plain_rollouts": True})`.

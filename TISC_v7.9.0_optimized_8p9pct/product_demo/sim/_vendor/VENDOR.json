@@ -1,0 +1,63 @@
+{
+ "commit": "e4915d2d28f59ff96258d8c986219a7d6beee23b",
+ "files": {
+  "model.py": {
+   "source": "src/tisc_traj/worldmodel/model.py",
+   "sha256": "aca039196cfbe2b5bbca0e1d2c9e9d3e72f8d29c46296a13ccf52f8310168809"
+  },
+  "heads.py": {
+   "source": "src/tisc_traj/worldmodel/heads.py",
+   "sha256": "e782a48a48f5f4c10631c70f4a404dc23f7b4d65c5145d8cd95b86c35b7fe7f1"
+  },
+  "labels.py": {
+   "source": "src/tisc_traj/worldmodel/labels.py",
+   "sha256": "216d59ba4e22144758160e10399a2be80c6fcd51d8a5e6f58bae48001bc8b577"
+  },
+  "masks.py": {
+   "source": "src/tisc_traj/worldmodel/masks.py",
+   "sha256": "6b2c4d457317e1e704d0705fd22040048bcd5bc098b119e0df34da3e99f46a4c"
+  },
+  "vocab.py": {
+   "source": "src/tisc_traj/worldmodel/vocab.py",
+   "sha256": "cbf420a47485cfede666417ee330663f53511605b6cc5badf47960f3d8694f62"
+  },
+  "codebook.py": {
+   "source": "src/tisc_traj/worldmodel/codebook.py",
+   "sha256": "1f07f8f80a9ace10348d7dd085c3231afb5ce2f4063b5550c3f5db24fff5362c"
+  },
+  "relations.py": {
+   "source": "src/tisc_traj/worldmodel/relations.py",
+   "sha256": "9c1146fe9342e7a8eff52d580fc735f1e54ed969e689573276e6d954354320e5"
+  },
+  "geometry.py": {
+   "source": "src/tisc_traj/worldmodel/geometry.py",
+   "sha256": "3e82b620e6f6fe5ebfea2567099097ee8b969d8ba3fb50cd683243e4a96a975d"
+  },
+  "rollout.py": {
+   "source": "src/tisc_traj/worldmodel/rollout.py",
+   "sha256": "b87e61b4a1200d7799383ea9900a613b7aa375a15852f6f8010047c667deb982"
+  },
+  "data.py": {
+   "source": "src/tisc_traj/worldmodel/data.py",
+   "sha256": "013dd238154b16db05c52b48f2489ead4265a77b2c5ad1df78f236a3dcfef529"
+  },
+  "build.py": {
+   "source": "src/tisc_traj/worldmodel/build.py",
+   "sha256": "7957570bad7c7bc2fb8001b80c73dfe774094b0fc089e729a58b9fa107a89ddd"
+  },
+  "prefix.py": {
+   "source": "src/tisc_traj/worldmodel/prefix.py",
+   "sha256": "7d100703f78a9499eaa2f4177daa25e6de0ae1f58c76df9722b1a01052392ece"
+  },
+  "build_v2.py": {
+   "source": "src/tisc_traj/data/build_v2.py",
+   "sha256": "08fbaa9a4b8edaa3e78a11425a11b97851f2720c1e6b58e9cd2ca0bff695f357"
+  }
+ },
+ "assets": {
+  "mh_codebooks_V512.npz": {
+   "source": "configs/v6/mh_codebooks_V512.npz",
+   "sha256": "d01fe1c9ecd9996a0f925238e47d6ce13fe504ff499f2da9c9016ed723fe9332"
+  }
+ }
+}

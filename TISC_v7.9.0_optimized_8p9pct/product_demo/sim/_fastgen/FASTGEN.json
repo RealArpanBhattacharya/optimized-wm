@@ -1,0 +1,64 @@
+{
+ "commit": "e268788ddb2913064194b8159bb5f4d7823ff580",
+ "files": {
+  "engine.py": {
+   "source": "src/tisc_traj/fastgen/engine.py",
+   "sha256": "a60250f4f865e918cdd7dad0da702ef32ecc7492c0d999bb551e7f583b71cd6e"
+  },
+  "fast.py": {
+   "source": "src/tisc_traj/fastgen/fast.py",
+   "sha256": "da907fc0b0766b19733e12021f7cfa23397dfcfef8efd633e97f1af36d0faabc"
+  },
+  "graphs.py": {
+   "source": "src/tisc_traj/fastgen/graphs.py",
+   "sha256": "ded495b992d07541961128bec6732434fd6c55d42b00ca073b362bc85e876b17"
+  },
+  "kernels.py": {
+   "source": "src/tisc_traj/fastgen/kernels.py",
+   "sha256": "568f09d60d028f1b810bf15b6ca5fd5d98035b2955dbc8857759bbd86eee8694"
+  },
+  "sampling.py": {
+   "source": "src/tisc_traj/fastgen/sampling.py",
+   "sha256": "f17882ee7f21b35f0b90a4e985b708ccb0e56cdb3f5fd81eb1879b4790e09b73"
+  },
+  "fused.py": {
+   "source": "src/tisc_traj/fastgen/fused.py",
+   "sha256": "06584a5ded8e5f02bd5d784d3196694f52af247f7f3045b38b0472c02204482a"
+  },
+  "fused_engine.py": {
+   "source": "src/tisc_traj/fastgen/fused_engine.py",
+   "sha256": "65c651ffb38249b3730fa626b2b6d4c5f94f8595e33f5b9847d32c3d1be35ec1"
+  },
+  "fp8_projection.py": {
+   "source": "src/tisc_traj/fastgen/fp8_projection.py",
+   "sha256": "482cf3819881bb7fcc4511778d3260439a0693bf0a934b3f8997cad9ef3e1778"
+  },
+  "sample_agents.py": {
+   "source": "src/tisc_traj/fastgen/sample_agents.py",
+   "sha256": "d0f417358f5f34a3b415af06ce69ec81ecb807394944b3f7d786b65f1a8fc351"
+  },
+  "grouped_attention.py": {
+   "source": "src/tisc_traj/fastgen/grouped_attention.py",
+   "sha256": "1c84a654ece5884fcc7d8e5970788341c5a2f1b66ad76cd7ac3fed9e95f25eb6"
+  },
+  "rmsnorm.py": {
+   "source": "src/tisc_traj/fastgen/rmsnorm.py",
+   "sha256": "cbe7242e90112817a455fbf8531543abc4103fa3da7a25e89c7aedf74c51b998"
+  },
+  "row_writes.py": {
+   "source": "src/tisc_traj/fastgen/row_writes.py",
+   "sha256": "e7575c61fa4a831dcc4c96bc3dc160bee7c4649866c2731be64fa457d8a2aaae"
+  },
+  "wide_qkv.py": {
+   "source": "src/tisc_traj/fastgen/wide_qkv.py",
+   "sha256": "a57aacbf27ac05cd24c40543d9974262c09df90e3db8a106c00f3ee157350124"
+  }
+ },
+ "assets": {
+  "fused_configs.json": {
+   "source": "src/tisc_traj/fastgen/fused_configs.json",
+   "sha256": "ba4cb0610d71b71615b7216ffe1f8f8a64ae6e71454525f1103add4daab1e6f8"
+  }
+ },
+ "local_changes": "See EXPERIMENT.md for the runtime changes applied to this snapshot."
+}

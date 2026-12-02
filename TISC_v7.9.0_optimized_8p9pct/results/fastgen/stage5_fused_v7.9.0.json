@@ -1,0 +1,220 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "load_s": 1.23,
+  "h_cap": 240,
+  "allow_tf32_default": false,
+  "mem_total_gb": 85.0,
+  "n_params": 23131968
+ },
+ "b0": 250,
+ "kernels": {
+  "swiglu_rel": 0.0016677993116900325,
+  "gemm_add_rel": 3.861473771848978e-07,
+  "qkv_time_q_rel": 0.0032638772390782833,
+  "qkv_time_k_rel": 0.003256330033764243,
+  "qkv_time_v_rel": 3.6795241612708196e-05,
+  "qkv_time_other_rows_zero": true,
+  "space_attn_rel": 0.002812792547047138,
+  "space_attn_last_rel": 0.002812792547047138,
+  "ok": true
+ },
+ "fused_warmup_s": 523.3,
+ "warm_total_s": 578.5,
+ "agree_row0": [
+  {
+   "i": 0,
+   "tp0_maxabs": 4.76837158203125e-07,
+   "ep0_maxabs": 0.0,
+   "tok0_agree": 0.9732173913043478,
+   "T_mean": [
+    43.568,
+    42.58
+   ]
+  },
+  {
+   "i": 49,
+   "tp0_maxabs": 1.1920928955078125e-07,
+   "ep0_maxabs": 2.384185791015625e-07,
+   "tok0_agree": 0.9848695652173913,
+   "T_mean": [
+    57.408,
+    55.792
+   ]
+  },
+  {
+   "i": 122,
+   "tp0_maxabs": 6.279269655351527e-07,
+   "ep0_maxabs": 1.1920928955078125e-07,
+   "tok0_agree": 0.9725217391304348,
+   "T_mean": [
+    42.672,
+    42.824
+   ]
+  }
+ ],
+ "ref_shard_s": {
+  "mean": 0.35152921039999685,
+  "p90": 0.4264275131000545,
+  "max": 0.4430914549999443
+ },
+ "ref_replay_ms_n30": {
+  "b250": 3.88,
+  "b128": 2.312,
+  "b64": 1.612,
+  "b32": 1.233,
+  "b16": 1.045,
+  "b8": 0.966,
+  "b4": 0.936
+ },
+ "fused_shard_s": {
+  "mean": 0.28850848699999004,
+  "p90": 0.34561627589998806,
+  "max": 0.3548106560000406
+ },
+ "fused_replay_ms_n30": {
+  "b250": 3.392,
+  "b128": 2.052,
+  "b64": 1.391,
+  "b32": 1.0,
+  "b16": 0.854,
+  "b8": 0.798,
+  "b4": 0.781
+ },
+ "fused_kernels_b0": {
+  "b": 250,
+  "gpu_ms": 3.368,
+  "n_kernels": 195,
+  "top": [
+   {
+    "name": "norm_gemm",
+    "count": 16,
+    "us": 791.8
+   },
+   {
+    "name": "_decode_attn",
+    "count": 8,
+    "us": 781.2
+   },
+   {
+    "name": "qkv",
+    "count": 16,
+    "us": 711.8
+   },
+   {
+    "name": "gemm_add",
+    "count": 32,
+    "us": 448.2
+   },
+   {
+    "name": "triton_poi_fused_f_gemm_add_14",
+    "count": 16,
+    "us": 138.8
+   },
+   {
+    "name": "space_attn",
+    "count": 8,
+    "us": 59.0
+   },
+   {
+    "name": "sm90_xmma_gemm_f32f32_tf32f32_f32_tn_n_tilesize64x128x32_warpgroupsize1x1x1_execute_segment_k_off_kernel__5x_c",
+    "count": 4,
+    "us": 46.2
+   },
+   {
+    "name": "triton_red_fused__softmax__to_copy_copy_cumsum_masked_fill_19",
+    "count": 1,
+    "us": 40.9
+   },
+   {
+    "name": "triton_poi_fused__to_copy_index_put_18",
+    "count": 1,
+    "us": 33.0
+   },
+   {
+    "name": "sm90_xmma_gemm_f32f32_tf32f32_f32_tn_n_tilesize128x128x32_warpgroupsize1x1x1_execute_segment_k_off_kernel__5x_",
+    "count": 2,
+    "us": 23.6
+   },
+   {
+    "name": "triton_poi_fused_gelu_10",
+    "count": 6,
+    "us": 23.4
+   },
+   {
+    "name": "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass:",
+    "count": 1,
+    "us": 21.0
+   }
+  ]
+ },
+ "fused_kernels_b4": {
+  "b": 4,
+  "gpu_ms": 0.722,
+  "n_kernels": 200,
+  "top": [
+   {
+    "name": "gemm_add",
+    "count": 32,
+    "us": 232.5
+   },
+   {
+    "name": "qkv",
+    "count": 16,
+    "us": 103.6
+   },
+   {
+    "name": "norm_gemm",
+    "count": 16,
+    "us": 93.8
+   },
+   {
+    "name": "_decode_attn",
+    "count": 8,
+    "us": 40.4
+   },
+   {
+    "name": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_tn_align4>(cutlass_80_tensorop_s1688gemm_64x64_",
+    "count": 10,
+    "us": 32.4
+   },
+   {
+    "name": "triton_poi_fused_f_gemm_add_14",
+    "count": 16,
+    "us": 24.1
+   },
+   {
+    "name": "space_attn",
+    "count": 8,
+    "us": 23.2
+   },
+   {
+    "name": "void cublasLt::splitKreduce_kernel<32, 16, int, float, float, float, float, false, float, float, float, true, ",
+    "count": 10,
+    "us": 18.3
+   },
+   {
+    "name": "Memcpy DtoD (Device -> Device)",
+    "count": 10,
+    "us": 10.0
+   },
+   {
+    "name": "triton_poi_fused_gelu_10",
+    "count": 6,
+    "us": 8.1
+   },
+   {
+    "name": "void at::native::vectorized_elementwise_kernel<2, at::native::FillFunctor<long>, std::array<char*, 1ul> >(int,",
+    "count": 8,
+    "us": 7.9
+   },
+   {
+    "name": "sm80_xmma_gemm_f32f32_tf32f32_f32_tn_n_tilesize32x32x64_stage3_warpsize2x2x1_tensor16x8x8_aligna4_alignc4_exec",
+    "count": 2,
+    "us": 7.5
+   }
+  ]
+ }
+}

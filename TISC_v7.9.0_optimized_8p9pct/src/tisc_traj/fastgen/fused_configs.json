@@ -1,0 +1,745 @@
+{
+ "norm_gemm": [
+  {
+   "key": [
+    26,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    104,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    208,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    416,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 32,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    832,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    1664,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    3328,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6500,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6656,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    13312,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    26000,
+    1728,
+    320,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 128,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  }
+ ],
+ "gemm_add": [
+  {
+   "key": [
+    26,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    26,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    104,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    104,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    208,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    208,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    416,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    416,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    832,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    832,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 16,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    1664,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    1664,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    3328,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    3328,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 64,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    6500,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6500,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    6656,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 32,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6656,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    13312,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    13312,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    26000,
+    320,
+    320
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    26000,
+    320,
+    864
+   ],
+   "config": {
+    "BM": 128,
+    "BN": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  }
+ ],
+ "qkv": [
+  {
+   "key": [
+    26,
+    0
+   ],
+   "config": {
+    "BM": 16,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    26,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    104,
+    0
+   ],
+   "config": {
+    "BM": 16,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    104,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    208,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    208,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    416,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    416,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    832,
+    0
+   ],
+   "config": {
+    "BM": 128,
+    "BK": 64,
+    "num_warps": 8,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    832,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    1664,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    1664,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    3328,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    3328,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6500,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    6500,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    6656,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    6656,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    13312,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    13312,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  },
+  {
+   "key": [
+    26000,
+    0
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 3
+   }
+  },
+  {
+   "key": [
+    26000,
+    1
+   ],
+   "config": {
+    "BM": 64,
+    "BK": 64,
+    "num_warps": 4,
+    "num_stages": 2
+   }
+  }
+ ]
+}

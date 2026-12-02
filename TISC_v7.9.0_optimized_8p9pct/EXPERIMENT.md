@@ -22,6 +22,7 @@ in each arm. All timed GPUs were H100 80 GB HBM3.
 | Pipelined BF16 projections and FP8 KV | 1 | 0.882 s | 0.581 s | 0.661 s | Pass | Pass | Pass |
 | Tuned BF16 projections, FP8 KV, fused sampling | 1 | 0.901 s | 0.561 s | 0.642 s | Pass | Pass | Pass |
 | Grouped attention and projections, shared first row | 1 | 0.889 s | 0.502 s | 0.579 s | Pass | Pass | Pass |
+| Grouped attention with faster feed-forward normalization | 1 | 0.896 s | 0.487 s | 0.575 s | Pass | Pass | Pass |
 | BF16 pipeline and stable KV, sharded 500 + 500 | 2 | 0.473 s | 0.373 s | 0.437 s | Pass | Pass | Pass |
 
 In the BF16 pipelined run, generated rows increased from 2.035 million to
@@ -120,6 +121,20 @@ modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
   --async-compaction --reuse-pos-embedding
 ```
 
+The split attention configuration keeps the original normalization and adds
+fused row writes and lossless reply packing.
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --projection triton-tuned --kv-cache fp8 --stable-kv --fine-buckets \
+  --no-plain-rollouts --fused-sampling --attention-backend split \
+  --grouped-projections --wide-qkv --shared-snap --broadcast-inputs \
+  --async-compaction --reuse-pos-embedding --fused-row-writes --packed-replies
+```
+
+Add `--extended-tiles --sync-interval 2 --bucket-step 32 --fast-norm-ffn`
+to reproduce the combined configuration with faster feed-forward normalization.
+
 To isolate the original FP8 precision experiments:
 
 ```bash
@@ -157,7 +172,7 @@ engine retains its original compaction ladder.
 
 ## Local verification
 
-All 23 local tests passed with Torch 2.8 and the Triton CPU interpreter.
+All 28 local tests passed with Torch 2.8 and the Triton CPU interpreter.
 Synthetic checks covered projection math, shared-prefix attention, stable
 KV addressing, FP8 cache conversion, and masked token sampling. The modified
 kernels also compiled offline for Hopper.

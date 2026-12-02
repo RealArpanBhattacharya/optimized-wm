@@ -1,9 +1,8 @@
 # TISC v7.9.0 single-H100 inference experiment
 
 The target is a mean end-to-end latency of **0.490 s or less** for 1,000 futures,
-with the model's existing quality gates passing. This checkout contains
-candidate engines and a paired benchmark. Candidate latency and full-model
-quality require a run with the real checkpoint and validation split.
+with the model's existing quality gates passing. The paired benchmark uses
+the v7.9.0 checkpoint and original validation split.
 
 The 8.9% handoff reports a reduction from 0.988 s to 0.901 s on one H100.
 The historical acceptance JSON shipped in the ZIP records a 0.995 s mean.
@@ -11,16 +10,35 @@ The benchmark compares both arms live because the saved JSON predates the
 pilot's documented timing. The saved four-H100 result is 0.306 s under a
 different deployment configuration.
 
+## Measured results
+
+One paired block per configuration, with 40 plays and 1,000 futures per play
+in each arm. All timed GPUs were H100 80 GB HBM3.
+
+| Candidate | H100s | Pilot mean | Candidate mean | Candidate p90 | Distribution | Forcing, branching, determinism | Teacher-forced heads |
+| --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| BF16, pre-normalized projections | 1 | 0.894 s | 0.720 s | 0.838 s | Pass | Pass | Pass |
+| BF16, pipelined projections and stable KV | 1 | 0.895 s | 0.627 s | 0.727 s | Pass | Pass | Pass |
+
+In the BF16 pipelined run, generated rows increased from 2.035 million to
+2.047 million and latency fell by 29.9%. The teacher-forced check scored all
+3,009 validation plays. The pilot and candidate generate independently
+with the same seed policy.
+
 ## Runtime changes
 
 | Option | What changes |
 | --- | --- |
 | `triton-prenorm` | Normalizes each token once before QKV and gate/up. The fused kernels consume the BF16 result and retain their FP32 epilogues. The original kernels repeat normalization in each output tile. |
+| `triton-pipeline`, `triton-tuned` | Pipeline projection tile loads. The tuned variant adds measured H100 tile selections for batch sizes 384, 768, and 1,000. |
 | `cublas-ffn`, `cublas` | Use BF16 inputs and FP32 outputs with cuBLAS, first for the FFN and then for the attention projections as well. This tests faster GEMMs against the cost of materializing their intermediate tensors. |
 | `fp8` projection | Packs E4M3 model weights once and scales each activation matrix before an FP8 cuBLASLt GEMM with FP32 output. |
 | `shared_prefix` | Reads the identical pre-snap KV rows from a shared cache on repeated-play queries. On mixed-play queries each sample still uses its own prefix. |
+| `stable_kv`, `fine_buckets` | Keep KV rows at stable future IDs and shrink the batch in finer increments. Compaction only packs the live model state. |
 | `fp8` KV cache | Stores time-block keys and values in E4M3 and converts them to FP32 when evaluating attention. At the original 1,000-future pool geometry, the KV buffers themselves are half the size. |
 | `plain_rollouts` | Specializes the graph for requests without history, forced agent coordinates, or forced events. Legality and terminal masks still apply. |
+| `fused_sampling` | Samples player and ball tokens directly from their masked logits and reuses the original random draws. |
+| `fp16` residuals | Store residual activations in FP16 with FP32 projection accumulation. This precision experiment failed rollout checks. |
 
 The supplied fused engine remains the default for existing callers. The
 benchmark's first candidate uses `triton-prenorm`, shared prefix and
@@ -41,7 +59,15 @@ From this directory, in a Modal session with read access to
 ```bash
 pip install "modal==1.7.0" "numpy<2.3" pytest
 python -m pytest src/tisc_traj/fastgen/tests -q
+export MODAL_IMAGE_BUILDER_VERSION=2025.06
 modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment
+```
+
+The BF16 pipeline configuration from the measured results uses:
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --projection triton-pipeline --stable-kv --fine-buckets
 ```
 
 To measure either FP8 change independently and then both together:
@@ -58,13 +84,16 @@ changes. `--repeats 1` runs one full pair for initial verification.
 
 Each pair runs the pilot and candidate sequentially in alternating order. A
 timed request covers dispatch, the full rollout, and return of the existing
-validation arrays. Each arm uses one H100 80 GB HBM3, the same 40 plays, all
+validation arrays. Each arm uses one H100 80 GB HBM3 by default, the same 40 plays, all
 1,000 futures, and seed set 44. Every arm runs `gate_v2` and `part_c`.
 The candidate also runs `tf_heads` over the full 3,009-play validation split.
 The report records per-play timings, percentiles, and gate details under
 `results/fastgen/experiment_*.json`. Model load, compile and graph capture
 are reported outside latency. `target_pass` requires a passing candidate and
 a paired mean at or below 0.490 s.
+
+`--gpus 2` measures two H100s with 500 futures per GPU and uses both
+responses in the timed query. Its paired control also uses two H100s.
 
 The bundled demo server accepts the candidate as
 `FuturesService(..., engine_options={"projection_backend": "triton-prenorm", "shared_prefix": True, "plain_rollouts": True})`.
@@ -73,8 +102,7 @@ engine retains its original compaction ladder.
 
 ## Local verification
 
-The repository's unit tests passed. Synthetic tests exercised the pre-normalized
-Triton projection kernels, shared-prefix attention, and FP8 cache conversion.
-The GPU code was also compiled offline for Hopper. These checks cover kernel
-compilation, shapes, and selected numerical behavior. A real H100 run with the
-original checkpoint and validation data is still required.
+All 23 local tests passed with Torch 2.8 and the Triton CPU interpreter.
+Synthetic checks covered projection math, shared-prefix attention, stable
+KV addressing, FP8 cache conversion, and masked token sampling. The modified
+kernels also compiled offline for Hopper.

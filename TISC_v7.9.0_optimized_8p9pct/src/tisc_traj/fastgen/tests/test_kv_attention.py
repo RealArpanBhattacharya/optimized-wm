@@ -71,3 +71,44 @@ def test_fp8_cache_write_saturates(runtime):
         torch.testing.assert_close(cache[:, :, 3].float(), expected, rtol=0, atol=0)
         assert not cache[:, :, :3].float().any()
         assert not cache[:, :, 4:].float().any()
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_indexed_cache_tracks_surviving_futures(runtime, shared):
+    torch, kernels, device = runtime
+    g = torch.Generator().manual_seed(44)
+    capacity, slots, heads, t, d = 6, 3, 2, 9, 64
+    shape = (capacity, slots, heads, t, d)
+    cache = [torch.randn(shape, generator=g).to(device=device, dtype=torch.bfloat16) for _ in range(2)]
+    reference = [x.clone() for x in cache]
+    prefix = None
+    prefix_rows = None
+    if shared:
+        prefix = [x[0, :, :, :5].clone() for x in cache]
+        prefix_rows = torch.tensor(4, device=device, dtype=torch.int32)
+        for packed, bank, expected in zip(cache, prefix, reference):
+            packed[:, :, :, :4].fill_(float("nan"))
+            expected[:, :, :, :4] = bank[:, :, :4]
+
+    for row, ids in zip((4, 5, 6), ([0, 1, 2, 3, 4, 5], [5, 3, 1, 6], [1, 6])):
+        n = torch.tensor([row], device=device)
+        gid = torch.tensor(ids, device=device)
+        active = gid < capacity
+        shape = (len(ids) * slots, heads, d)
+        q, k, v = (torch.randn(shape, generator=g).to(device=device, dtype=torch.bfloat16) for _ in range(3))
+        kcache, vcache = (x.flatten(0, 1) for x in cache)
+        kernels.store_kv_row(k, v, kcache, vcache, n, gid=gid, cache_slots=slots)
+        for target, row_values in zip(reference, (k, v)):
+            target[gid[active], :, :, row] = row_values.view(len(ids), slots, heads, d)[active]
+
+        valid_q = q.view(len(ids), slots, heads, d)[active].flatten(0, 1)
+        valid_cache = [x[gid[active]].flatten(0, 1) for x in reference]
+        expected = kernels.decode_attention(valid_q, *valid_cache, n)
+        actual = kernels.decode_attention(q, kcache, vcache, n, prefix=prefix,
+                                          prefix_rows=prefix_rows, gid=gid, cache_slots=slots)
+        actual = actual.view(len(ids), slots, heads, d)
+        torch.testing.assert_close(actual[active].flatten(0, 1), expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual[~active], torch.zeros_like(actual[~active]))
+    for actual, expected in zip(cache, reference):
+        # The stable cache keeps private rows at their original future IDs.
+        torch.testing.assert_close(actual[:, :, :, 4:], expected[:, :, :, 4:], rtol=0, atol=0)

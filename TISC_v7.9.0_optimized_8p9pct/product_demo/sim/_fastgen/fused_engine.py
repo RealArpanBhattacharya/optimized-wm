@@ -1,10 +1,12 @@
 # VENDORED from src/tisc_traj/fastgen/fused_engine.py @ e268788ddb29 by product_demo/tools/vendor_fastgen.py -- DO NOT EDIT.
 """Fused `GraphEngine` and opt-in transformer projection backends.
 
-The default executes five Triton kernels per block. `triton-prenorm` reuses one
-normalized activation across the projection tiles. `cublas-ffn` uses CUDA BF16
-GEMMs with FP32 output in the feed-forward path, and `cublas` also substitutes
-the attention projections. `fp8` quantizes the inputs to the same projections.
+The default executes five Triton kernels per block. `triton-prenorm` reuses a
+normalized activation across projection tiles. `triton-pipeline` prefetches
+GEMM tiles, and `triton-tuned` uses measured H100 tile sizes on supported
+batches. `cublas-ffn` uses CUDA BF16 GEMMs with FP32 output for feed-forward,
+and `cublas` also substitutes attention projections. `fp8` quantizes projection
+inputs.
 """
 from __future__ import annotations
 
@@ -13,15 +15,23 @@ from .graphs import GraphEngine
 
 class FusedGraphEngine(GraphEngine):
     def __init__(self, model, codebooks, *, projection_backend: str = "triton",
-                 shared_prefix: bool = False, kv_cache: str = "bf16", **kw):
+                 shared_prefix: bool = False, kv_cache: str = "bf16", residual_dtype: str = "fp32", **kw):
         import torch
         from . import fused as FU
         if kv_cache not in {"bf16", "fp8"}:
             raise ValueError(f"unknown KV cache dtype: {kv_cache!r}")
         self.kv_cache = kv_cache
-        if projection_backend not in {"triton", "triton-prenorm", "cublas-ffn", "cublas", "fp8"}:
+        if projection_backend not in {"triton", "triton-prenorm", "triton-pipeline", "triton-tuned",
+                                      "cublas-ffn", "cublas", "fp8"}:
             raise ValueError(f"unknown projection backend: {projection_backend!r}")
         self.projection_backend = projection_backend
+        self._pipeline_projection = projection_backend in {"triton-pipeline", "triton-tuned"}
+        self._prenorm_projection = projection_backend == "triton-prenorm" or self._pipeline_projection
+        if residual_dtype not in {"fp32", "fp16"}:
+            raise ValueError(f"unknown residual dtype: {residual_dtype!r}")
+        if residual_dtype == "fp16" and not self._prenorm_projection:
+            raise ValueError("FP16 residuals require a pre-normalizing Triton projection backend")
+        self._residual_dtype = torch.float16 if residual_dtype == "fp16" else torch.float32
         self.shared_prefix = bool(shared_prefix)
         FU.register_ops()
         if projection_backend in {"cublas-ffn", "cublas"}:
@@ -29,8 +39,10 @@ class FusedGraphEngine(GraphEngine):
         self._fu_ready = False
         super().__init__(model, codebooks, **kw)
         fe = self.fe
+        self._tuned_projection = (projection_backend == "triton-tuned" and residual_dtype == "fp32"
+                                  and self.N == 26 and torch.cuda.get_device_name(self.dev) == "NVIDIA H100 80GB HBM3")
         for w in fe.W:
-            if projection_backend in {"triton", "triton-prenorm"}:
+            if projection_backend == "triton" or self._prenorm_projection:
                 g, u = w["gu"][:fe.d_ff], w["gu"][fe.d_ff:]
                 w["gu_i"] = torch.stack([g, u], 1).reshape(2 * fe.d_ff, fe.d).contiguous()
             if abs(w["eq"] - w["ek"]) > 0:
@@ -47,6 +59,9 @@ class FusedGraphEngine(GraphEngine):
             self._prefix_rows = torch.zeros((), device=self.dev, dtype=torch.int32)
         self._fu_ready = True
 
+    def _grid(self, st):
+        return super()._grid(st).to(self._residual_dtype)
+
     def _ffn_f(self, w, x):
         import torch
         fe = self.fe
@@ -55,10 +70,11 @@ class FusedGraphEngine(GraphEngine):
             gate, up = self._project(h, w, "gu").split(self.fe.d_ff, dim=-1)
             act = (torch.nn.functional.silu(gate) * up).to(fe.bf)
             return x + self._project(act, w, "down")
-        prenorm = self.projection_backend == "triton-prenorm"
+        prenorm = self._prenorm_projection
         h = fe._rms(x, w["n2"], w["e2"]).to(fe.bf).contiguous() if prenorm else x
-        act = torch.ops.fastgen.f_norm_gemm(h, w["n2"], float(w["e2"]), w["gu_i"], True, prenorm)
-        return torch.ops.fastgen.f_gemm_add(act, w["down"], x)
+        act = torch.ops.fastgen.f_norm_gemm(h, w["n2"], float(w["e2"]), w["gu_i"], True,
+                                           prenorm, self._pipeline_projection, self._tuned_projection)
+        return torch.ops.fastgen.f_gemm_add(act, w["down"], x, self._pipeline_projection, self._tuned_projection)
 
     def _project(self, a, w, key):
         if self.projection_backend == "fp8":
@@ -72,26 +88,27 @@ class FusedGraphEngine(GraphEngine):
         q, k, v = self._project(h, w, "qkv").view(-1, 3, self.H, self.dh).unbind(1)
         return self.fe._rms(q, w["qn"], w["eq"]), self.fe._rms(k, w["kn"], w["ek"]), v
 
-    def _qkv_time(self, w, x, Kc, Vc):
+    def _qkv_time(self, w, x, Kc, Vc, gid=None):
         import torch
         fe = self.fe
         if self.projection_backend in {"cublas", "fp8"}:
             q, k, v = self._qkv_fp32(w, x)
             c, s = fe.cos[self.s_n], fe.sin[self.s_n]
             q, k = self._rope(q, c, s), self._rope(k, c, s)
-            torch.ops.fastgen.store_kv_row(k, v.to(fe.bf), Kc, Vc, self.s_n)
+            torch.ops.fastgen.store_kv_row(k, v.to(fe.bf), Kc, Vc, self.s_n, gid, self.N)
             return q
-        prenorm = self.projection_backend == "triton-prenorm"
+        prenorm = self._prenorm_projection
         h = fe._rms(x, w["n1"], w["e1"]).to(fe.bf).contiguous() if prenorm else x
         return torch.ops.fastgen.f_qkv_time(h, w["n1"], float(w["e1"]), w["qkv"], w["qn"], w["kn"],
-                                             float(w["eq"]), self.H, fe.cos, fe.sin, self.s_n, Kc, Vc, prenorm)
+                                             float(w["eq"]), self.H, fe.cos, fe.sin, self.s_n, Kc, Vc, prenorm,
+                                             gid, self.N, self._pipeline_projection, self._tuned_projection)
 
     def _attention_output(self, w, x, o):
         import torch
         o = o.view(x.shape[0], self.d)
         if self.projection_backend in {"cublas", "fp8"}:
             return x + self._project(o, w, "o")
-        return torch.ops.fastgen.f_gemm_add(o, w["o"], x)
+        return torch.ops.fastgen.f_gemm_add(o, w["o"], x, self._pipeline_projection, self._tuned_projection)
 
     def _prefix_graph(self):
         is_new = self.pre is None
@@ -136,14 +153,14 @@ class FusedGraphEngine(GraphEngine):
                 for source, target in zip(src, dst):
                     target[:, :, :self.P].copy_(source.clamp(-limit, limit))
 
-    def _time(self, w, x, Kc, Vc):
+    def _time(self, w, x, Kc, Vc, gid=None):
         import torch
-        q = self._qkv_time(w, x, Kc, Vc)
+        q = self._qkv_time(w, x, Kc, Vc, gid)
         if self.shared_prefix and "shared_kv" in w:
             k, v = w["shared_kv"]
-            o = torch.ops.fastgen.f_attend_shared(q, Kc, Vc, self.s_n, k, v, self._prefix_rows)
+            o = torch.ops.fastgen.f_attend_shared(q, Kc, Vc, self.s_n, k, v, self._prefix_rows, gid, self.N)
         else:
-            o = torch.ops.fastgen.f_attend(q, Kc, Vc, self.s_n)
+            o = torch.ops.fastgen.f_attend(q, Kc, Vc, self.s_n, gid, self.N)
         x = self._attention_output(w, x, o)
         return self._ffn_f(w, x)
 
@@ -153,10 +170,11 @@ class FusedGraphEngine(GraphEngine):
         if self.projection_backend in {"cublas", "fp8"}:
             q, k, v = (part.to(fe.bf).contiguous() for part in self._qkv_fp32(w, x))
         else:
-            prenorm = self.projection_backend == "triton-prenorm"
+            prenorm = self._prenorm_projection
             h = fe._rms(x, w["n1"], w["e1"]).to(fe.bf).contiguous() if prenorm else x
             q, k, v = torch.ops.fastgen.f_qkv_space(h, w["n1"], float(w["e1"]), w["qkv"], w["qn"], w["kn"],
-                                                    float(w["eq"]), self.H, prenorm)
+                                                    float(w["eq"]), self.H, prenorm, self._pipeline_projection,
+                                                    self._tuned_projection)
         o = torch.ops.fastgen.f_space_attn(q, k, v, self.mask_last if last else self.mask_grid, self.N)
         x = self._attention_output(w, x, o)
         x = self._ffn_f(w, x)

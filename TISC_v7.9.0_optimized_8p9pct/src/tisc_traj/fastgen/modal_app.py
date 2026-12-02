@@ -561,14 +561,23 @@ def stage6_regular(model: str = "v7.9.0", tf: bool = True):
         print("tf_heads   ", "PASS" if th.get("pass") else "FAIL", th.get("kl"), th.get("fused_vs_exact_rel"), th.get("error", ""))
 
 
-@app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
-def stage6_experiment_arm(model: str, ids: list[int], options: dict) -> dict:
+def _experiment_arm(model: str, ids: list[int], options: dict, n_gpu: int) -> dict:
     import sys
     sys.path.insert(0, "/root")
     from fastgen import multigpu as MG
 
-    return _safe(MG.run, *_paths(model), n_gpu=1, ids=ids, engine="fused", seed_sets=(44,),
+    return _safe(MG.run, *_paths(model), n_gpu=n_gpu, ids=ids, engine="fused", seed_sets=(44,),
                  checks=True, variants=False, engine_options=options, require_h100=True)
+
+
+@app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
+def stage6_experiment_arm(model: str, ids: list[int], options: dict) -> dict:
+    return _experiment_arm(model, ids, options, 1)
+
+
+@app.function(image=image, gpu="H100!:2", volumes=VOL, timeout=3600)
+def stage6_experiment_arm_g2(model: str, ids: list[int], options: dict) -> dict:
+    return _experiment_arm(model, ids, options, 2)
 
 
 @app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
@@ -582,16 +591,25 @@ def stage6_experiment_tf(model: str, options: dict) -> dict:
 
 @app.local_entrypoint()
 def stage6_experiment(model: str = "v7.9.0", projection: str = "triton-prenorm", kv_cache: str = "bf16",
-                      shared_prefix: bool = True, plain_rollouts: bool = True, repeats: int = 2):
-    """Pair a candidate with the supplied 8.9% pilot on the existing single-H100 acceptance workload."""
+                      shared_prefix: bool = True, plain_rollouts: bool = True, stable_kv: bool = False,
+                      fine_buckets: bool = False, repeats: int = 2, candidate_first: bool = False, gpus: int = 1,
+                      residual_dtype: str = "fp32", fused_sampling: bool = False):
+    """Pair a candidate with the supplied 8.9% pilot on one H100, or measure two-H100 sharding."""
     from statistics import mean
 
-    if projection not in {"triton", "triton-prenorm", "cublas-ffn", "cublas", "fp8"}:
+    if projection not in {"triton", "triton-prenorm", "triton-pipeline", "triton-tuned", "cublas-ffn", "cublas", "fp8"}:
         raise ValueError(f"unknown projection backend: {projection!r}")
     if kv_cache not in {"bf16", "fp8"} or repeats < 1:
         raise ValueError("choose a bf16 or fp8 KV cache and at least one paired repeat")
+    if gpus not in {1, 2}:
+        raise ValueError("choose one or two H100s")
+    if residual_dtype not in {"fp32", "fp16"}:
+        raise ValueError("choose fp32 or fp16 residuals")
+    run_arm = stage6_experiment_arm if gpus == 1 else stage6_experiment_arm_g2
     options = {"projection_backend": projection, "kv_cache": kv_cache,
-               "shared_prefix": shared_prefix, "plain_rollouts": plain_rollouts}
+               "shared_prefix": shared_prefix, "plain_rollouts": plain_rollouts,
+               "stable_kv": stable_kv, "fine_buckets": fine_buckets, "residual_dtype": residual_dtype,
+               "fused_sampling": fused_sampling}
     ST = _load_stats()
     ref = json.loads((RESULTS / f"ref_exact_{model}.json").read_text())
     ids = ref["play_ids"]
@@ -600,15 +618,15 @@ def stage6_experiment(model: str = "v7.9.0", projection: str = "triton-prenorm",
     by_i = {p["i"]: p for p in ref["plays"]}
     pairs = []
     out = RESULTS / f"experiment_{model}_{projection}_{kv_cache}_{time.time_ns()}.json"
-    report = {"model": model, "n_futures": 1000, "play_ids": ids, "seed_set": 44,
+    report = {"model": model, "n_gpus_per_query": gpus, "n_futures": 1000, "play_ids": ids, "seed_set": 44,
               "candidate_options": options, "target_s": 0.49, "pairs": pairs}
 
     for i in range(repeats):
-        order = ("pilot", "candidate") if i % 2 == 0 else ("candidate", "pilot")
+        order = ("candidate", "pilot") if bool(i % 2) != candidate_first else ("pilot", "candidate")
         pair = {"order": order}
         pairs.append(pair)
         for label in order:
-            result = stage6_experiment_arm.remote(model, ids, options if label == "candidate" else {})
+            result = run_arm.remote(model, ids, options if label == "candidate" else {})
             pair[label] = result
             if "error" in result:
                 out.write_text(json.dumps(report, indent=1))

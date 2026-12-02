@@ -55,17 +55,44 @@ def _build():
     def tuned(name, keys):
         return (lambda f: triton.autotune(configs=TUNE[name], key=keys)(f)) if AUTO else (lambda f: f)
 
+    @triton.jit
+    def _dot_tile(X, W, WN, r, rm, rn, mm, mn, sxm, k0, acc,
+                  K: tl.constexpr, BK: tl.constexpr, PRENORM: tl.constexpr):
+        rk = k0 + tl.arange(0, BK)
+        mk = rk < K
+        a = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
+        if not PRENORM:
+            wn = tl.load(WN + rk, mask=mk, other=0.0)
+            a = (a * r[:, None] * wn[None, :]).to(tl.bfloat16)
+        w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None] & mn[None, :], other=0.0)
+        return tl.dot(a, w, acc)
+
+    @triton.jit
+    def _project(X, W, WN, r, rm, rn, mm, mn, sxm,
+                 K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                 PRENORM: tl.constexpr, PIPELINE: tl.constexpr):
+        acc = tl.zeros([BM, BN], tl.float32)
+        if PIPELINE:
+            for k0 in tl.range(0, K, BK, num_stages=3):
+                acc = _dot_tile(X, W, WN, r, rm, rn, mm, mn, sxm, k0, acc, K, BK, PRENORM)
+        else:
+            for k0 in tl.static_range(0, K, BK):
+                acc = _dot_tile(X, W, WN, r, rm, rn, mm, mn, sxm, k0, acc, K, BK, PRENORM)
+        return acc
+
     @tuned("norm_gemm", ["M", "N", "K", "SWIGLU"])
     @triton.jit
     def norm_gemm(X, WN, W, Y, M, eps, sxm, sym,
                   K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                  SWIGLU: tl.constexpr, PRENORM: tl.constexpr):
+                  SWIGLU: tl.constexpr, PRENORM: tl.constexpr, PIPELINE: tl.constexpr):
         """Y = (rmsnorm(X) * WN).bf16 @ W^T. X fp32 [M, K], W bf16 [N, K].
         SWIGLU: W rows interleaved (2j = gate j, 2j+1 = up j) -> Y [M, N/2] = silu(gate) * up."""
         pm, pn = tl.program_id(0), tl.program_id(1)
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
-        if not PRENORM:
+        if PRENORM:
+            r = tl.full([BM], 1.0, tl.float32)
+        else:
             ss = tl.zeros([BM], tl.float32)
             for k0 in tl.static_range(0, K, BK):
                 rk = k0 + tl.arange(0, BK)
@@ -74,18 +101,7 @@ def _build():
             r = 1.0 / tl.sqrt(ss / K + eps)
         rn = pn * BN + tl.arange(0, BN)
         mn = rn < N
-        acc = tl.zeros([BM, BN], tl.float32)
-        for k0 in tl.static_range(0, K, BK):
-            rk = k0 + tl.arange(0, BK)
-            mk = rk < K
-            x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
-            if PRENORM:
-                a = x
-            else:
-                wn = tl.load(WN + rk, mask=mk, other=0.0)
-                a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
-            w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None] & mn[None, :], other=0.0)
-            acc = tl.dot(a, w, acc)
+        acc = _project(X, W, WN, r, rm, rn, mm, mn, sxm, K, BM, BN, BK, PRENORM, PIPELINE)
         if SWIGLU:
             g, u = tl.split(tl.reshape(acc, [BM, BN // 2, 2]))
             act = g * tl.sigmoid(g) * u
@@ -97,30 +113,27 @@ def _build():
     @tuned("gemm_add", ["M", "N", "K"])
     @triton.jit
     def gemm_add(A, W, R, Y, M, sam, srm, sym,
-                 K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
-        """Y = R + A @ W^T. A bf16 [M, K], W bf16 [N, K], R / Y fp32 [M, N] (Y may alias R)."""
+                 K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                 PIPELINE: tl.constexpr):
+        """Y = R + A @ W^T. The sum accumulates in FP32 and stores in Y's residual dtype."""
         pm, pn = tl.program_id(0), tl.program_id(1)
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
         rn = pn * BN + tl.arange(0, BN)
         mn = rn < N
-        acc = tl.zeros([BM, BN], tl.float32)
-        for k0 in tl.static_range(0, K, BK):
-            rk = k0 + tl.arange(0, BK)
-            mk = rk < K
-            a = tl.load(A + rm[:, None] * sam + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
-            w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None] & mn[None, :], other=0.0)
-            acc = tl.dot(a, w, acc)
+        acc = _project(A, W, A, tl.full([BM], 1.0, tl.float32), rm, rn, mm, mn, sam,
+                       K, BM, BN, BK, True, PIPELINE)
         mo = mm[:, None] & mn[None, :]
         res = tl.load(R + rm[:, None] * srm + rn[None, :], mask=mo, other=0.0)
         tl.store(Y + rm[:, None] * sym + rn[None, :], acc + res, mask=mo)
 
     @tuned("qkv", ["M", "ROPE"])
     @triton.jit
-    def qkv(X, WN, W, QN, KN, COS, SIN, NPTR, Q, KO, VO, M, eps, qk_eps, sxm,
+    def qkv(X, WN, W, QN, KN, COS, SIN, NPTR, Q, KO, VO, GID, M, eps, qk_eps, sxm,
             sqm, sqh, skm, skh, skt, svm, svh, svt,
             K: tl.constexpr, H: tl.constexpr, D: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
-            ROPE: tl.constexpr, PRENORM: tl.constexpr):
+            ROPE: tl.constexpr, PRENORM: tl.constexpr,
+            CACHE_SLOTS: tl.constexpr, CACHE_ROWS: tl.constexpr, PIPELINE: tl.constexpr):
         """One (row block, output head tile): which = q / k / v of head h. rmsnorm(X) @ W^T, then for q / k
         a per-head RMSNorm (QN / KN) and, if ROPE, the rotary embedding at row n (interleaved pairs);
         q -> Q [M, H, D]; k / v -> KO / VO at time index n (cache, ROPE) or [M, H, D] (space)."""
@@ -129,7 +142,9 @@ def _build():
         h = pt % H
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
-        if not PRENORM:
+        if PRENORM:
+            r = tl.full([BM], 1.0, tl.float32)
+        else:
             ss = tl.zeros([BM], tl.float32)
             for k0 in tl.static_range(0, K, BK):
                 rk = k0 + tl.arange(0, BK)
@@ -138,18 +153,8 @@ def _build():
             r = 1.0 / tl.sqrt(ss / K + eps)
         rd = tl.arange(0, D)
         rn = pt * D + rd
-        acc = tl.zeros([BM, D], tl.float32)
-        for k0 in tl.static_range(0, K, BK):
-            rk = k0 + tl.arange(0, BK)
-            mk = rk < K
-            x = tl.load(X + rm[:, None] * sxm + rk[None, :], mask=mm[:, None] & mk[None, :], other=0.0)
-            if PRENORM:
-                a = x
-            else:
-                wn = tl.load(WN + rk, mask=mk, other=0.0)
-                a = (x * r[:, None] * wn[None, :]).to(tl.bfloat16)
-            w = tl.load(W + rn[None, :] * K + rk[:, None], mask=mk[:, None], other=0.0)
-            acc = tl.dot(a, w, acc)
+        acc = _project(X, W, WN, r, rm, rn, mm, tl.full([D], True, tl.int1), sxm,
+                       K, BM, D, BK, PRENORM, PIPELINE)
         n = tl.load(NPTR)
         if which < 2:
             g = tl.where(which == 0, tl.load(QN + rd), tl.load(KN + rd))
@@ -164,6 +169,14 @@ def _build():
                 y2 = x1 * s[None, :] + x2 * c[None, :]
                 acc = tl.reshape(tl.join(y1, y2), [BM, D])
         out = acc.to(tl.bfloat16)
+        if CACHE_SLOTS:
+            # One global ID per future, with N consecutive world-model slots.
+            gid = tl.load(GID + rm // CACHE_SLOTS, mask=mm, other=-1)
+            cache_m = gid * CACHE_SLOTS + rm % CACHE_SLOTS
+            cache_mask = mm & (gid >= 0) & (cache_m < CACHE_ROWS)
+        else:
+            cache_m = rm
+            cache_mask = mm
         if which == 0:
             tl.store(Q + rm[:, None] * sqm + h * sqh + rd[None, :], out, mask=mm[:, None])
         elif which == 1:
@@ -171,13 +184,15 @@ def _build():
                 key = tl.clamp(out.to(tl.float32), -448., 448.).to(tl.float8e4nv)
             else:
                 key = out
-            tl.store(KO + rm[:, None] * skm + h * skh + n * skt + rd[None, :], key, mask=mm[:, None])
+            tl.store(KO + cache_m[:, None] * skm + h * skh + n * skt + rd[None, :],
+                     key, mask=cache_mask[:, None])
         else:
             if VO.dtype.element_ty == tl.float8e4nv:
                 value = tl.clamp(out.to(tl.float32), -448., 448.).to(tl.float8e4nv)
             else:
                 value = out
-            tl.store(VO + rm[:, None] * svm + h * svh + n * svt + rd[None, :], value, mask=mm[:, None])
+            tl.store(VO + cache_m[:, None] * svm + h * svh + n * svt + rd[None, :],
+                     value, mask=cache_mask[:, None])
 
     @triton.jit
     def space_attn(Q, KK, VV, MASK, O, sqm, sqh, NS: tl.constexpr, H: tl.constexpr, D: tl.constexpr,
@@ -212,6 +227,20 @@ _PIN = {}
 KEYS = {"norm_gemm": ("M", "N", "K", "SWIGLU"), "gemm_add": ("M", "N", "K"), "qkv": ("M", "ROPE")}
 DEFAULT = {"BM": 64, "BN": 64, "BK": 32, "num_warps": 4, "num_stages": 3}
 
+# H100 SXM measurements for the three tested v7.9.0 buckets at 26 tokens per future.
+# Each tuple is (BM, BN, BK, num_warps, num_stages). The GEMM loop stays at three stages.
+_TUNED_ROWS = (384 * 26, 768 * 26, 1000 * 26)
+_TUNED_PIPELINE = {
+    "norm_gemm": {(m, 1728, 320, 1): (128, 128, 64, 8, 2) for m in _TUNED_ROWS},
+    "qkv": {(m, rope): (128, 64, 64, 4, 2 if rope else 3) for m in _TUNED_ROWS for rope in (0, 1)},
+    "gemm_add": {
+        (384 * 26, 320, 864): (128, 128, 64, 4, 2),
+        (384 * 26, 320, 320): (128, 64, 32, 4, 2),
+        (1000 * 26, 320, 864): (128, 128, 64, 4, 3),
+        (1000 * 26, 320, 320): (64, 64, 64, 4, 3),
+    },
+}
+
 
 def _pinned(name: str, key: tuple) -> dict:
     import json
@@ -227,12 +256,14 @@ def _pinned(name: str, key: tuple) -> dict:
     return DEFAULT
 
 
-def _launch(name: str, grid_fn, args: tuple, key: tuple, **const):
+def _launch(name: str, grid_fn, args: tuple, key: tuple, *, tuned: bool = False, **const):
     k = _k()[name]
     if _k()["_auto"]:
         k[grid_fn](*args, **const)
         return
-    c = dict(_pinned(name, key))
+    tile = _TUNED_PIPELINE[name].get(key) if tuned and const.get("PIPELINE") else None
+    c = (dict(zip(("BM", "BN", "BK", "num_warps", "num_stages"), tile, strict=True))
+         if tile is not None else dict(_pinned(name, key)))
     nw, ns = c.pop("num_warps"), c.pop("num_stages")
     if name == "qkv":
         c.pop("BN", None)
@@ -259,29 +290,33 @@ def _k():
 
 
 # ------------------------------------------------------------------ python launchers
-def norm_gemm(x, wn, eps: float, W, swiglu: bool = False, *, prenorm: bool = False):
+def norm_gemm(x, wn, eps: float, W, swiglu: bool = False, *, prenorm: bool = False, pipeline: bool = False,
+              tuned: bool = False):
     import torch
     M, K = x.shape
     N = W.shape[0]
     y = torch.empty(M, N // 2 if swiglu else N, device=x.device, dtype=torch.bfloat16)
     _launch("norm_gemm", lambda m: (triton_cdiv(M, m["BM"]), triton_cdiv(N, m["BN"])),
             (x, wn, W, y, M, eps, x.stride(0), y.stride(0)), (M, N, K, int(swiglu)),
-            K=K, N=N, SWIGLU=swiglu, PRENORM=prenorm)
+            tuned=tuned and prenorm and x.dtype == W.dtype == torch.bfloat16,
+            K=K, N=N, SWIGLU=swiglu, PRENORM=prenorm, PIPELINE=pipeline)
     return y
 
 
-def gemm_add(a, W, r, out=None):
+def gemm_add(a, W, r, out=None, *, pipeline: bool = False, tuned: bool = False):
     import torch
     M, K = a.shape
     N = W.shape[0]
-    out = torch.empty(M, N, device=a.device, dtype=torch.float32) if out is None else out
+    out = torch.empty(M, N, device=a.device, dtype=r.dtype) if out is None else out
     _launch("gemm_add", lambda m: (triton_cdiv(M, m["BM"]), triton_cdiv(N, m["BN"])),
-            (a, W, r, out, M, a.stride(0), r.stride(0), out.stride(0)), (M, N, K), K=K, N=N)
+            (a, W, r, out, M, a.stride(0), r.stride(0), out.stride(0)), (M, N, K),
+            tuned=tuned and a.dtype == W.dtype == torch.bfloat16 and r.dtype == out.dtype == torch.float32,
+            K=K, N=N, PIPELINE=pipeline)
     return out
 
 
 def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, Kc=None, Vc=None, *,
-        prenorm: bool = False):
+        prenorm: bool = False, gid=None, cache_slots: int = 0, pipeline: bool = False, tuned: bool = False):
     """-> q [M, H, D]; and k, v either written into the time cache at row n (Kc / Vc [M, H, T, D], ROPE)
     or returned [M, H, D] (space)."""
     import torch
@@ -300,10 +335,19 @@ def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, K
         svm, svh, svt = vo.stride(0), vo.stride(1), 0
         n_ptr = torch.zeros(1, dtype=torch.long, device=x.device) if n_ptr is None else n_ptr
         cos = sin = q                                   # unused (ROPE False)
+    if gid is None:
+        gid, cache_slots, cache_rows = n_ptr, 0, 0
+    else:
+        assert rope and cache_slots > 0 and M == gid.numel() * cache_slots and Kc.shape == Vc.shape
+        cache_rows = Kc.shape[0]
+    if tuned and rope:
+        tuned = (cache_slots == 26 and Kc.shape[2] == 245 and Kc.dtype == Vc.dtype == torch.bfloat16)
     _launch("qkv", lambda m: (triton_cdiv(M, m["BM"]), 3 * H),
-            (x, wn, W, qn, kn, cos, sin, n_ptr, q, ko, vo, M, eps, qk_eps, x.stride(0),
+            (x, wn, W, qn, kn, cos, sin, n_ptr, q, ko, vo, gid, M, eps, qk_eps, x.stride(0),
              q.stride(0), q.stride(1), skm, skh, skt, svm, svh, svt), (M, int(rope)),
-            K=K, H=H, D=D, ROPE=rope, PRENORM=prenorm)
+            tuned=tuned and prenorm and (K, H, D) == (320, 5, 64) and x.dtype == W.dtype == torch.bfloat16,
+            K=K, H=H, D=D, ROPE=rope, PRENORM=prenorm, CACHE_SLOTS=cache_slots, CACHE_ROWS=cache_rows,
+            PIPELINE=pipeline)
     return (q, None, None) if rope else (q, ko, vo)
 
 
@@ -331,65 +375,73 @@ def register_ops():
     lib = "fastgen"
 
     @torch.library.custom_op(f"{lib}::f_norm_gemm", mutates_args=(),
-                             schema="(Tensor x, Tensor wn, float eps, Tensor W, bool swiglu, bool prenorm=False) -> Tensor")
-    def _ng(x, wn, eps, W, swiglu, prenorm=False):
-        return norm_gemm(x, wn, eps, W, swiglu, prenorm=prenorm)
+                             schema="(Tensor x, Tensor wn, float eps, Tensor W, bool swiglu, "
+                                    "bool prenorm=False, bool pipeline=False, bool tuned=False) -> Tensor")
+    def _ng(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False):
+        return norm_gemm(x, wn, eps, W, swiglu, prenorm=prenorm, pipeline=pipeline, tuned=tuned)
 
     @_ng.register_fake
-    def _(x, wn, eps, W, swiglu, prenorm=False):
+    def _(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False):
         return x.new_empty(x.shape[0], W.shape[0] // 2 if swiglu else W.shape[0], dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_gemm_add", mutates_args=(),
-                             schema="(Tensor a, Tensor W, Tensor r) -> Tensor")
-    def _ga(a, W, r):
-        return gemm_add(a, W, r)
+                             schema="(Tensor a, Tensor W, Tensor r, bool pipeline=False, bool tuned=False) -> Tensor")
+    def _ga(a, W, r, pipeline=False, tuned=False):
+        return gemm_add(a, W, r, pipeline=pipeline, tuned=tuned)
 
     @_ga.register_fake
-    def _(a, W, r):
-        return r.new_empty(a.shape[0], W.shape[0], dtype=torch.float32)
+    def _(a, W, r, pipeline=False, tuned=False):
+        return r.new_empty(a.shape[0], W.shape[0])
 
     @torch.library.custom_op(f"{lib}::f_qkv_time", mutates_args=("Kc", "Vc"),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
                                     "int H, Tensor cos, Tensor sin, Tensor n, Tensor(a!) Kc, Tensor(b!) Vc, "
-                                    "bool prenorm=False) -> Tensor")
-    def _qt(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False):
-        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=prenorm)[0]
+                                    "bool prenorm=False, Tensor? gid=None, int cache_slots=0, "
+                                    "bool pipeline=False, bool tuned=False) -> Tensor")
+    def _qt(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False, gid=None, cache_slots=0,
+            pipeline=False, tuned=False):
+        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=prenorm,
+                   gid=gid, cache_slots=cache_slots, pipeline=pipeline, tuned=tuned)[0]
 
     @_qt.register_fake
-    def _(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False):
+    def _(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False, gid=None, cache_slots=0,
+          pipeline=False, tuned=False):
         return x.new_empty(x.shape[0], H, W.shape[0] // (3 * H), dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_qkv_space", mutates_args=(),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
-                                    "int H, bool prenorm=False) -> (Tensor, Tensor, Tensor)")
-    def _qs(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False):
-        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=prenorm)
+                                    "int H, bool prenorm=False, bool pipeline=False, bool tuned=False) "
+                                    "-> (Tensor, Tensor, Tensor)")
+    def _qs(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False):
+        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=prenorm, pipeline=pipeline, tuned=tuned)
 
     @_qs.register_fake
-    def _(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False):
+    def _(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False):
         D = W.shape[0] // (3 * H)
         e = lambda: x.new_empty(x.shape[0], H, D, dtype=torch.bfloat16)  # noqa: E731
         return e(), e(), e()
 
     @torch.library.custom_op(f"{lib}::f_attend", mutates_args=(),
-                             schema="(Tensor q, Tensor Kc, Tensor Vc, Tensor n) -> Tensor")
-    def _at(q, Kc, Vc, n):
+                             schema="(Tensor q, Tensor Kc, Tensor Vc, Tensor n, Tensor? gid=None, "
+                                    "int cache_slots=0) -> Tensor")
+    def _at(q, Kc, Vc, n, gid=None, cache_slots=0):
         from .kernels import decode_attention
-        return decode_attention(q, Kc, Vc, n)
+        return decode_attention(q, Kc, Vc, n, gid=gid, cache_slots=cache_slots)
 
     @_at.register_fake
-    def _(q, Kc, Vc, n):
+    def _(q, Kc, Vc, n, gid=None, cache_slots=0):
         return torch.empty_like(q)
 
     @torch.library.custom_op(f"{lib}::f_attend_shared", mutates_args=(),
                              schema="(Tensor q, Tensor Kc, Tensor Vc, Tensor n, Tensor pk, Tensor pv, "
-                                    "Tensor prefix_rows) -> Tensor")
-    def _ats(q, Kc, Vc, n, pk, pv, prefix_rows):
+                                    "Tensor prefix_rows, Tensor? gid=None, int cache_slots=0) -> Tensor")
+    def _ats(q, Kc, Vc, n, pk, pv, prefix_rows, gid=None, cache_slots=0):
         from .kernels import decode_attention
-        return decode_attention(q, Kc, Vc, n, prefix=(pk, pv), prefix_rows=prefix_rows)
+        return decode_attention(q, Kc, Vc, n, prefix=(pk, pv), prefix_rows=prefix_rows,
+                                gid=gid, cache_slots=cache_slots)
 
     @_ats.register_fake
-    def _(q, Kc, Vc, n, pk, pv, prefix_rows):
+    def _(q, Kc, Vc, n, pk, pv, prefix_rows, gid=None, cache_slots=0):
         return torch.empty_like(q)
 
     @torch.library.custom_op(f"{lib}::f_space_attn", mutates_args=(),

@@ -55,7 +55,8 @@ def _pow2_at_least(c: int, floor: int) -> int:
 class GraphEngine:
     def __init__(self, model, codebooks, *, h_cap: int, B_max: int = 1024, floor: int = 4,
                  pool_rows=(1024 * 128, 512 * 245), compile: bool = True, compile_mode: str | None = None,
-                 tf32: bool = False, plain_rollouts: bool = False):
+                 tf32: bool = False, plain_rollouts: bool = False, stable_kv: bool = False,
+                 fine_buckets: bool = False, fused_sampling: bool = False):
         import torch
         from .fast import FastEngine
         self.fe = fe = FastEngine(model, codebooks)
@@ -72,8 +73,15 @@ class GraphEngine:
         self.n_time = sum(w["time"] for w in fe.W)
         dev = self.dev
         self.kv_dtype = self._kv_cache_dtype(fe.bf)
+        self.stable_kv = bool(stable_kv)
+        self.fine_buckets = bool(fine_buckets)
         # KV pools: [rows, N, H, dh] flat per (time block, K|V)
         self.pool_rows = tuple(int(p) for p in pool_rows)
+        if self.stable_kv:
+            rows = self.B_max * self.T_full
+            if rows > sum(self.pool_rows):
+                raise ValueError(f"stable KV needs {rows} sample-rows, budget is {sum(self.pool_rows)}")
+            self.pool_rows = (rows,)
         self.pools = [[[torch.empty(pr * self.N * self.H * self.dh, device=dev, dtype=self.kv_dtype)
                         for _ in range(2)]
                        for _ in range(self.n_time)] for pr in self.pool_rows]     # separate storages: no aliasing
@@ -124,6 +132,11 @@ class GraphEngine:
         # tf32: the fp32 input encoders (position / relation / context MLPs) on tensor cores; the block
         # GEMMs are bf16 regardless. Process-wide flag (it is what the engine's numerics are validated with).
         self.plain_rollouts = bool(plain_rollouts)
+        self._slot_to_player = None
+        if fused_sampling:
+            from .sample_agents import make_slot_map, register_ops as register_sampling
+            register_sampling()
+            self._slot_to_player = make_slot_map(fe.player_slots, self.E)
         self.tf32 = bool(tf32)
         if tf32:
             torch.backends.cuda.matmul.allow_tf32 = True
@@ -136,6 +149,8 @@ class GraphEngine:
         return default
 
     def _cache_views(self, b: int, pool: int):
+        if self.stable_kv:
+            b, pool = self.B_max, 0
         T = min(self.T_full, self.pool_rows[pool] // b)
         n = b * self.N * self.H * T * self.dh
         if T < 1:
@@ -170,6 +185,8 @@ class GraphEngine:
     def bucket(self, b: int, pool: int, forced: bool, *, plain: bool = False):
         """-> (graph, state, cache views, T_cap); captured on first use."""
         import torch
+        if self.stable_kv:
+            pool = 0
         key = (b, pool, forced, True) if plain else (b, pool, forced)
         if key in self.graphs:
             return self.graphs[key]
@@ -265,7 +282,7 @@ class GraphEngine:
         parts = [g, m._phase_input(st["cur_phase"], st["prev_event"]).unsqueeze(1), st["aux"]]
         return (st["ident"] + torch.cat(parts, dim=1)).reshape(-1, self.d).float()
 
-    def _time(self, w, x, Kc, Vc):
+    def _time(self, w, x, Kc, Vc, gid=None):
         from .kernels import decode_attention
         fe = self.fe
         M = x.shape[0]
@@ -273,7 +290,7 @@ class GraphEngine:
         c, s = fe.cos[self.s_n], fe.sin[self.s_n]                     # [1, dh/2]
         q, k = self._rope(q, c, s), self._rope(k, c, s)
         import torch
-        o = torch.ops.fastgen.kv_attend(q, k, v, Kc, Vc, self.s_n)
+        o = torch.ops.fastgen.kv_attend(q, k, v, Kc, Vc, self.s_n, gid, self.N)
         x = x + o.reshape(M, self.d) @ w["o"].t()
         return fe._ffn(w, x)
 
@@ -328,21 +345,26 @@ class GraphEngine:
         b = st["alive"].shape[0]
         r = self.s_r
         x = self._grid(st)
+        cache_args = {"gid": st["gid"]} if self.stable_kv else {}
         for bi in range(fe.ls):
             w = fe.W[bi]
             if w["time"]:
-                x = self._time(w, x, cache[bi][0], cache[bi][1])
+                x = self._time(w, x, cache[bi][0], cache[bi][1], **cache_args)
             else:
                 x, _ = self._space(w, x, b, fe.grid_mask)
         x_pre = x
         x_out, saved = self._last(x_pre, b)
         hd = fe.heads(x_out)
-        lg = torch.empty(b, E, hd["player"].shape[-1], device=self.dev)
-        lg[:, fe.player_slots] = hd["player"]
-        lg[:, fe.ball] = hd["ball"]
-        lg.masked_fill_(fe.bad_agents, float("-inf"))
         u = _uniforms_t(self.s_seed, st["sid"], r, fe.streams_agents)
-        tok = _icdf(lg, u, self.s_invt)
+        if self._slot_to_player is not None:
+            tok = torch.ops.fastgen.sample_agent_tokens(
+                hd["player"], hd["ball"], self._slot_to_player, fe.bad_agents, u, self.s_invt)
+        else:
+            lg = torch.empty(b, E, hd["player"].shape[-1], device=self.dev)
+            lg[:, fe.player_slots] = hd["player"]
+            lg[:, fe.ball] = hd["ball"]
+            lg.masked_fill_(fe.bad_agents, float("-inf"))
+            tok = _icdf(lg, u, self.s_invt)
         pos_now = st["pos_now"]
         emit_pos = pos_now + fe.C_agents[torch.arange(E, device=self.dev), tok]
         cur = st["cur_phase"]
@@ -437,6 +459,17 @@ class GraphEngine:
                    "pos_prev2": ppos[:, max(k - 2, 0)], "ctx": ctx, "phase_now": start, "event_prev": none}
             fe.trunk(fe.grid_input(row, constants, k), cache, k, batch_size)
 
+    def _decode_buckets(self, B0: int):
+        sizes = []
+        b = self.floor
+        while b < B0:
+            sizes.append(b)
+            b *= 2
+        if self.fine_buckets:
+            first = max(128, ((self.floor + 63) // 64) * 64)
+            sizes = sorted(set(sizes).union(range(first, B0, 64)))
+        return sizes
+
     def warmup(self, B0: int, forced: bool = False) -> float:
         """Capture every bucket graph a B0-sample query can visit -- (B0, pool 0) and every power of
         two below B0 (>= floor) in both pools -- so capture time is excluded from query latency."""
@@ -444,12 +477,10 @@ class GraphEngine:
         self._prefix_graph()                 # the shared pre-snap rows' B-1 graph (else captured by query 1)
         plain = self.plain_rollouts and not forced
         self.bucket(B0, 0, forced, plain=plain)
-        b = self.floor
-        while b < B0:
-            for pool in (0, 1):
-                if self.pool_rows[pool] // b > self.P:
+        for b in self._decode_buckets(B0):
+            for pool, pool_rows in enumerate(self.pool_rows):
+                if pool_rows // b > self.P:
                     self.bucket(b, pool, forced, plain=plain)
-            b *= 2
         return time.time() - t0
 
     def generate(self, batch: dict, *, seed: int = 0, sample_id=None, hist: dict | None = None,
@@ -530,6 +561,11 @@ class GraphEngine:
         pt = batch["pre_tokens"].to(dev).long()
         pok = batch["pre_ok"].to(dev).bool()
         ppos = batch["pre_pos"].to(dev).float()
+        # Stable storage reserves all futures; only the current query's IDs need prefill.
+        prefill_cache = cache
+        if self.stable_kv and B0 < self.B_max and not separate_prefix:
+            prefill_cache = [tuple(t[:B0 * N] for t in layer) if layer is not None else None
+                             for layer in cache]
         if b_pre == 1:
             pg, pst, c_pre = self._prefix_graph()
             pst["ident"].copy_(K["ident"])
@@ -543,11 +579,11 @@ class GraphEngine:
                 self.s_n.fill_(k)
                 pg.replay()
             if not separate_prefix:
-                for (Kc, Vc), (K1, V1) in ((a, c) for a, c in zip(cache, c_pre) if a is not None):
+                for (Kc, Vc), (K1, V1) in ((a, c) for a, c in zip(prefill_cache, c_pre) if a is not None):
                     Kc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = K1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
                     Vc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = V1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
         else:
-            self._prefill_unshared(cache, pt, pok, ppos, ctx, K, B0)
+            self._prefill_unshared(prefill_cache, pt, pok, ppos, ctx, K, B0)
         st["prev_tok"].copy_(pt[:, P - 1].expand(B0, -1))
         st["prev_ok"].copy_(pok[:, P - 1].expand(B0, -1))
         st["pos_now"].copy_(o["pos"][:B0, 0])
@@ -574,6 +610,9 @@ class GraphEngine:
                 if n_alive == 0:
                     break
                 nb = _pow2_at_least(n_alive, self.floor)
+                if self.fine_buckets:
+                    aligned = ((max(n_alive, self.floor) + 63) // 64) * 64
+                    nb = min(nb, max(128, aligned))
                 if nb < b:
                     g, st, cache, T_cap, b, pool = self._compact(
                         st, cache, b, pool, nb, P + r, forced, first_row=P if separate_prefix else 0, plain=plain)
@@ -595,14 +634,16 @@ class GraphEngine:
         idx = torch.nonzero(st["alive"], as_tuple=True)[0]
         c = int(idx.numel())
         self._writeback(st)
-        npool = pool ^ 1
+        npool = 0 if self.stable_kv else pool ^ 1
         g2, st2, cache2, T2 = self.bucket(nb, npool, forced, plain=plain)
-        if n_rows >= T2:
+        if n_rows >= T2 and not self.stable_kv:
             raise RuntimeError(f"KV capacity: bucket {nb} holds {T2} rows, need {n_rows}")
         fresh = self._new_state(nb)
         for k, v in st2.items():
             v.copy_(fresh[k])
             v[:c] = st[k][idx]
+        if self.stable_kv:
+            return g2, st2, cache2, T2, nb, npool
         N, H, dh = self.N, self.H, self.dh
         rows = slice(first_row, n_rows)
         for a, a2 in zip(cache, cache2):

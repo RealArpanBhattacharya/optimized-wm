@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,8 @@ def test_plain_rollout_core_matches_general_graph_without_interventions():
     from fastgen.graphs import GraphEngine
 
     ge = GraphEngine.__new__(GraphEngine)
+    ge._slot_to_player = None
+    ge.stable_kv = False
     ge.E, ge.dev, ge.V = 3, "cpu", None
     ge.s_r = torch.tensor([2])
     ge.s_seed, ge.s_invt, ge.s_R = torch.tensor(17), torch.tensor(1.2), torch.zeros(1, dtype=torch.long)
@@ -67,3 +70,30 @@ def test_plain_rollout_core_matches_general_graph_without_interventions():
     assert plain.keys() == general.keys()
     for key in general:
         torch.testing.assert_close(plain[key], general[key], rtol=0, atol=0)
+
+
+def test_fused_agent_sampler_respects_slot_mapping_and_masks():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from fastgen.graphs import _icdf
+    from fastgen.sample_agents import make_slot_map, sample_agents
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    elif torch.cuda.is_available():
+        device = "cuda"
+    else:
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    random = torch.Generator(device=device).manual_seed(123)
+    slots = torch.tensor([2, 0], device=device)
+    player = torch.randn(11, 2, 53, device=device, generator=random)
+    ball = torch.randn(11, 53, device=device, generator=random)
+    bad = torch.zeros(3, 53, dtype=torch.bool, device=device)
+    bad[0, 39:] = True
+    bad[1, 5:11] = True
+    bad[2, ::4] = True
+    u = torch.rand(11, 3, device=device, generator=random)
+    inv_t = torch.tensor(0.8, device=device)
+    logits = torch.stack((player[:, 1], ball, player[:, 0]), dim=1).masked_fill(bad, float("-inf"))
+    slot_map = make_slot_map(slots, 3)
+    torch.testing.assert_close(sample_agents(player, ball, slot_map, bad, u, inv_t), _icdf(logits, u, inv_t))

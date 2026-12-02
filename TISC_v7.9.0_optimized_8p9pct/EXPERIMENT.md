@@ -22,7 +22,10 @@ in each arm. All timed GPUs were H100 80 GB HBM3.
 | Pipelined BF16 projections and FP8 KV | 1 | 0.882 s | 0.581 s | 0.661 s | Pass | Pass | Pass |
 | Tuned BF16 projections, FP8 KV, fused sampling | 1 | 0.901 s | 0.561 s | 0.642 s | Pass | Pass | Pass |
 | Grouped attention and projections, shared first row | 1 | 0.889 s | 0.502 s | 0.579 s | Pass | Pass | Pass |
+| Grouped attention with extended tiles and tighter compaction | 1 | 0.897 s | 0.500 s | 0.567 s | Pass | Pass | Pass |
 | Grouped attention with faster feed-forward normalization | 1 | 0.896 s | 0.487 s | 0.575 s | Pass | Pass | Pass |
+| Split attention, original normalization, packed replies | 1 | 0.913 s | 0.488 s | 0.565 s | Pass | Pass | Pass |
+| Split attention with faster feed-forward normalization and packed replies | 1 | 0.904 s | **0.473 s** | 0.561 s | Pass | Pass | Pass |
 | BF16 pipeline and stable KV, sharded 500 + 500 | 2 | 0.473 s | 0.373 s | 0.437 s | Pass | Pass | Pass |
 
 In the BF16 pipelined run, generated rows increased from 2.035 million to
@@ -32,8 +35,9 @@ with the same seed policy.
 
 The first tuned configuration reduced mean latency by 37.8%. The grouped
 configuration reduced it by 43.5% and came within 12 ms of the 0.490 s
-single-H100 target. The two-H100 candidate reduced mean latency by 21.0%
-against its two-H100 pilot.
+single-H100 target. The fastest one-H100 configuration reduced mean latency
+by 47.6% against its paired pilot and cleared the target by 16.6 ms. The
+two-H100 candidate reduced mean latency by 21.0% against its two-H100 pilot.
 
 FP8 KV passed history replay when ordinary rollouts and history replay used the
 same graph path. The FP8 projection and KV combination took 1.124 s and
@@ -133,7 +137,9 @@ modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
 ```
 
 Add `--extended-tiles --sync-interval 2 --bucket-step 32 --fast-norm-ffn`
-to reproduce the combined configuration with faster feed-forward normalization.
+to either command to reproduce its run with faster feed-forward normalization.
+For each normalization configuration, the grouped and split runs produced
+identical saved summaries and rollout-length sequences on all 40 plays.
 
 To isolate the original FP8 precision experiments:
 

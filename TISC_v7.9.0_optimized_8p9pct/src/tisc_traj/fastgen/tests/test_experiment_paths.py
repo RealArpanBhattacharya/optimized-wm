@@ -32,6 +32,74 @@ def test_fp8_projection_packs_finite_values_and_traces_cuda_shapes():
         assert output.dtype == torch.float32
 
 
+def test_broadcast_inputs_keep_repeat_shape_and_shared_detection():
+    torch = pytest.importorskip("torch")
+    from fastgen.fast import _is_shared
+    from fastgen.parity import _expand
+
+    single = {"pos": torch.ones(1, 3, 2), "role_id": torch.arange(3).view(1, 3)}
+    repeated = _expand(single, 8, "cpu", broadcast=True)
+    for key, value in repeated.items():
+        torch.testing.assert_close(value, _expand(single, 8, "cpu")[key])
+        assert value.stride(0) == 0
+    assert _is_shared(repeated, None)
+    single["pos"][0, 0, 0] = torch.nan
+    assert not _is_shared(_expand(single, 8, "cpu", broadcast=True), None)
+
+
+@pytest.mark.parametrize("forced", [False, True])
+def test_fused_row_writes_match_visible_outputs_and_rolling_state(forced):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    from fastgen.graphs import GraphEngine
+
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    elif torch.cuda.is_available():
+        device = "cuda"
+    else:
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    random = torch.Generator(device=device).manual_seed(24)
+    b, cap, horizon, slots, events, terminals = 3, 4, 7, 3, 4, 5
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=random, device=device)
+
+    def ints(*shape):
+        return torch.randint(-1, 4, shape, generator=random, device=device)
+
+    result = {"new_pos": rand(b, slots, 2), "out_tok": ints(b, slots), "out_ok": ints(b, slots).bool(),
+              "ep": rand(b, events), "out_ev": ints(b), "out_ph": ints(b), "tp": rand(b, terminals),
+              "resid": rand(b, slots), "tok": ints(b, slots), "ok": ints(b, slots).bool(), "ev": ints(b),
+              "cur_next": ints(b), "alive_next": ints(b).bool(), "T_hat": ints(b), "term": ints(b),
+              "pos_embedding": rand(b, slots, 4)}
+    state = {"gid": torch.tensor([3, cap, 1], device=device), "pos_now": rand(b, slots, 2),
+             "pos_prev": rand(b, slots, 2), "pos_prev2": rand(b, slots, 2), "prev_tok": ints(b, slots),
+             "prev_ok": ints(b, slots).bool(), "cur_phase": ints(b), "prev_event": ints(b), "T_hat": ints(b),
+             "term": ints(b), "alive": ints(b).bool(), "bos": ints(b).bool(), "pos_embedding": rand(b, slots, 4)}
+    output = {"pos": rand(cap + 1, horizon + 1, slots, 2), "tokens": ints(cap + 1, horizon, slots),
+              "ok": ints(cap + 1, horizon, slots).bool(), "event_prob": rand(cap + 1, horizon, events),
+              "event": ints(cap + 1, horizon), "phase": ints(cap + 1, horizon + 1),
+              "term_prob": rand(cap + 1, horizon, terminals), "force_resid": rand(cap + 1, horizon, slots)}
+
+    def advance(fused):
+        engine = GraphEngine.__new__(GraphEngine)
+        engine.fused_row_writes = fused
+        engine.s_r = torch.tensor([2], device=device)
+        engine._core_fn = lambda *args: result
+        engine.out = {key: value.clone() for key, value in output.items()}
+        rolling = {key: value.clone() for key, value in state.items()}
+        engine._row(rolling, None, b, forced)
+        return engine.out, rolling
+
+    standard, standard_state = advance(False)
+    fused, fused_state = advance(True)
+    for key in standard:
+        torch.testing.assert_close(fused[key][:cap], standard[key][:cap], rtol=0, atol=0)
+    for key in standard_state:
+        torch.testing.assert_close(fused_state[key], standard_state[key], rtol=0, atol=0)
+
+
 def test_plain_rollout_core_matches_general_graph_without_interventions():
     torch = pytest.importorskip("torch")
     from fastgen.graphs import GraphEngine

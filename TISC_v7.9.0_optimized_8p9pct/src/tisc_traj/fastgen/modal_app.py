@@ -566,8 +566,11 @@ def _experiment_arm(model: str, ids: list[int], options: dict, n_gpu: int) -> di
     sys.path.insert(0, "/root")
     from fastgen import multigpu as MG
 
+    engine_options = dict(options)
+    packed_replies = engine_options.pop("packed_replies", False)
     return _safe(MG.run, *_paths(model), n_gpu=n_gpu, ids=ids, engine="fused", seed_sets=(44,),
-                 checks=True, variants=False, engine_options=options, require_h100=True)
+                 checks=True, variants=False, engine_options=engine_options, require_h100=True,
+                 packed_replies=packed_replies)
 
 
 @app.function(image=image, gpu="H100!", volumes=VOL, timeout=3600)
@@ -586,14 +589,22 @@ def stage6_experiment_tf(model: str, options: dict) -> dict:
     sys.path.insert(0, "/root")
     from fastgen import tune as TU
 
-    return _safe(TU.tf_heads, *_paths(model), engine_options=options, require_h100=True)
+    engine_options = dict(options)
+    engine_options.pop("packed_replies", None)
+    return _safe(TU.tf_heads, *_paths(model), engine_options=engine_options, require_h100=True)
 
 
 @app.local_entrypoint()
 def stage6_experiment(model: str = "v7.9.0", projection: str = "triton-prenorm", kv_cache: str = "bf16",
                       shared_prefix: bool = True, plain_rollouts: bool = True, stable_kv: bool = False,
                       fine_buckets: bool = False, repeats: int = 2, candidate_first: bool = False, gpus: int = 1,
-                      residual_dtype: str = "fp32", fused_sampling: bool = False):
+                      residual_dtype: str = "fp32", fused_sampling: bool = False,
+                      shared_snap: bool = False, broadcast_inputs: bool = False, async_compaction: bool = False,
+                      reuse_pos_embedding: bool = False, attention_backend: str = "triton",
+                      grouped_projections: bool = False, wide_qkv: bool = False,
+                      sync_interval: int = 4, bucket_step: int = 64, fast_norm: bool = False,
+                      extended_tiles: bool = False, fast_norm_ffn: bool = False, fused_row_writes: bool = False,
+                      packed_replies: bool = False):
     """Pair a candidate with the supplied 8.9% pilot on one H100, or measure two-H100 sharding."""
     from statistics import mean
 
@@ -609,7 +620,12 @@ def stage6_experiment(model: str = "v7.9.0", projection: str = "triton-prenorm",
     options = {"projection_backend": projection, "kv_cache": kv_cache,
                "shared_prefix": shared_prefix, "plain_rollouts": plain_rollouts,
                "stable_kv": stable_kv, "fine_buckets": fine_buckets, "residual_dtype": residual_dtype,
-               "fused_sampling": fused_sampling}
+               "fused_sampling": fused_sampling, "shared_snap": shared_snap, "broadcast_inputs": broadcast_inputs,
+               "async_compaction": async_compaction, "reuse_pos_embedding": reuse_pos_embedding,
+               "attention_backend": attention_backend, "grouped_projections": grouped_projections, "wide_qkv": wide_qkv,
+               "sync_interval": sync_interval, "bucket_step": bucket_step, "fast_norm": fast_norm,
+               "extended_tiles": extended_tiles, "fast_norm_ffn": fast_norm_ffn, "fused_row_writes": fused_row_writes,
+               "packed_replies": packed_replies}
     ST = _load_stats()
     ref = json.loads((RESULTS / f"ref_exact_{model}.json").read_text())
     ids = ref["play_ids"]

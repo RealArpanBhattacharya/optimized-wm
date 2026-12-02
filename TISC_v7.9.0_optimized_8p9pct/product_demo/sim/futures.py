@@ -82,7 +82,8 @@ def _pool_rows(b: int) -> tuple[int, int]:
     return (p * 128, max(4, p // 2) * 245)
 
 
-def build_inputs(rt, split: str, i: int, n: int, spec: dict | None, hist: dict | None, hist_rows: int):
+def build_inputs(rt, split: str, i: int, n: int, spec: dict | None, hist: dict | None, hist_rows: int,
+                 *, broadcast: bool = False):
     """-> (batch, hist tensors, compiled force) for n samples of ONE input, exactly as
     `Runtime.rollout` builds them (one history broadcast to every sample)."""
     import torch
@@ -91,8 +92,14 @@ def build_inputs(rt, split: str, i: int, n: int, spec: dict | None, hist: dict |
     from ._vendor import vocab as V
     pl = rt.play(split, i)
     b1 = DA.collate([pl["_play"]], n_emit=23)
-    batch = {k: (v.expand(n, *v.shape[1:]).contiguous().to(rt.dev)
-                 if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == 1 else v) for k, v in b1.items()}
+    def expand(value):
+        if not torch.is_tensor(value) or value.ndim == 0 or value.shape[0] != 1:
+            return value
+        if broadcast:
+            return value.to(rt.dev).expand(n, *value.shape[1:])
+        return value.expand(n, *value.shape[1:]).contiguous().to(rt.dev)
+
+    batch = {key: expand(value) for key, value in b1.items()}
     R, h = 0, None
     if hist is not None:
         if hist.get("source") == "truth":
@@ -145,7 +152,7 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
         try:
             lo, hi = msg["shard"]
             batch, hist, comp, R = build_inputs(rt, msg["split"], msg["i"], hi - lo, msg.get("spec"),
-                                                msg.get("hist"), msg.get("hist_rows", 0))
+                                                msg.get("hist"), msg.get("hist_rows", 0), broadcast=ge.broadcast_inputs)
             torch.cuda.synchronize()
             t1 = time.perf_counter()
             o = ge.generate(batch, seed=msg["seed"], sample_id=torch.arange(lo, hi, device=ge.dev),

@@ -114,9 +114,17 @@ def _build():
     @triton.jit
     def gemm_add(A, W, R, Y, M, sam, srm, sym,
                  K: tl.constexpr, N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                 PIPELINE: tl.constexpr):
+                 PIPELINE: tl.constexpr, GROUP_M: tl.constexpr):
         """Y = R + A @ W^T. The sum accumulates in FP32 and stores in Y's residual dtype."""
-        pm, pn = tl.program_id(0), tl.program_id(1)
+        if GROUP_M:
+            pid = tl.program_id(0)
+            tiles_m, tiles_n = tl.cdiv(M, BM), tl.cdiv(N, BN)
+            first_m = (pid // (GROUP_M * tiles_n)) * GROUP_M
+            width = tl.minimum(tiles_m - first_m, GROUP_M)
+            local = pid % (GROUP_M * tiles_n)
+            pm, pn = first_m + local % width, local // width
+        else:
+            pm, pn = tl.program_id(0), tl.program_id(1)
         rm = pm * BM + tl.arange(0, BM)
         mm = rm < M
         rn = pn * BN + tl.arange(0, BN)
@@ -241,6 +249,29 @@ _TUNED_PIPELINE = {
     },
 }
 
+# Second H100 sweep for the larger fine-compaction buckets and stable FP8 temporal QKV.
+_EXTENDED_SMALL_ROWS = (512 * 26, 640 * 26)
+_EXTENDED_LARGE_ROWS = (832 * 26, 896 * 26, 960 * 26)
+_EXTENDED_PIPELINE = {
+    "norm_gemm": {
+        **{(m, 1728, 320, 1): (128, 128, 64, 8, 3) for m in _EXTENDED_SMALL_ROWS},
+        **{(m, 1728, 320, 1): (128, 128, 64, 8, 2) for m in _EXTENDED_LARGE_ROWS},
+    },
+    "qkv": {
+        **{(m, 0): (128, 64, 64, 4, 2) for m in _EXTENDED_SMALL_ROWS},
+        **{(m, 0): (128, 64, 64, 4, 3) for m in _EXTENDED_LARGE_ROWS},
+        **{(m, 1, "fp8"): (128, 64, 32, 4, 2)
+           for m in _TUNED_ROWS + _EXTENDED_SMALL_ROWS + _EXTENDED_LARGE_ROWS},
+    },
+    "gemm_add": {
+        **{(m, 320, 864): (64, 128, 64, 4, 2) for m in _EXTENDED_SMALL_ROWS},
+        **{(m, 320, 864): (128, 128, 64, 4, 3) for m in _EXTENDED_LARGE_ROWS},
+        **{(m, 320, 320): (64, 128, 64, 4, 3) for m in _EXTENDED_LARGE_ROWS},
+        (512 * 26, 320, 320): (64, 64, 64, 4, 2),
+        (640 * 26, 320, 320): (64, 128, 64, 4, 2),
+    },
+}
+
 
 def _pinned(name: str, key: tuple) -> dict:
     import json
@@ -256,12 +287,19 @@ def _pinned(name: str, key: tuple) -> dict:
     return DEFAULT
 
 
-def _launch(name: str, grid_fn, args: tuple, key: tuple, *, tuned: bool = False, **const):
+def _launch(name: str, grid_fn, args: tuple, key: tuple, *, tuned: bool = False, extended_tiles: bool = False,
+            tuned_key: tuple | None = None, **const):
     k = _k()[name]
     if _k()["_auto"]:
         k[grid_fn](*args, **const)
         return
-    tile = _TUNED_PIPELINE[name].get(key) if tuned and const.get("PIPELINE") else None
+    tile = None
+    if tuned and const.get("PIPELINE"):
+        pin_key = key if tuned_key is None else tuned_key
+        if extended_tiles:
+            tile = _EXTENDED_PIPELINE[name].get(pin_key)
+        if tile is None:
+            tile = _TUNED_PIPELINE[name].get(pin_key)
     c = (dict(zip(("BM", "BN", "BK", "num_warps", "num_stages"), tile, strict=True))
          if tile is not None else dict(_pinned(name, key)))
     nw, ns = c.pop("num_warps"), c.pop("num_stages")
@@ -291,37 +329,56 @@ def _k():
 
 # ------------------------------------------------------------------ python launchers
 def norm_gemm(x, wn, eps: float, W, swiglu: bool = False, *, prenorm: bool = False, pipeline: bool = False,
-              tuned: bool = False):
+              tuned: bool = False, extended_tiles: bool = False):
     import torch
     M, K = x.shape
     N = W.shape[0]
     y = torch.empty(M, N // 2 if swiglu else N, device=x.device, dtype=torch.bfloat16)
     _launch("norm_gemm", lambda m: (triton_cdiv(M, m["BM"]), triton_cdiv(N, m["BN"])),
             (x, wn, W, y, M, eps, x.stride(0), y.stride(0)), (M, N, K, int(swiglu)),
-            tuned=tuned and prenorm and x.dtype == W.dtype == torch.bfloat16,
+            tuned=tuned and prenorm and x.dtype == W.dtype == torch.bfloat16, extended_tiles=extended_tiles,
             K=K, N=N, SWIGLU=swiglu, PRENORM=prenorm, PIPELINE=pipeline)
     return y
 
 
-def gemm_add(a, W, r, out=None, *, pipeline: bool = False, tuned: bool = False):
+def gemm_add(a, W, r, out=None, *, pipeline: bool = False, tuned: bool = False, grouped: bool = False,
+             extended_tiles: bool = False):
     import torch
     M, K = a.shape
     N = W.shape[0]
     out = torch.empty(M, N, device=a.device, dtype=r.dtype) if out is None else out
-    _launch("gemm_add", lambda m: (triton_cdiv(M, m["BM"]), triton_cdiv(N, m["BN"])),
-            (a, W, r, out, M, a.stride(0), r.stride(0), out.stride(0)), (M, N, K),
-            tuned=tuned and a.dtype == W.dtype == torch.bfloat16 and r.dtype == out.dtype == torch.float32,
-            K=K, N=N, PIPELINE=pipeline)
+    tuned = tuned and a.dtype == W.dtype == torch.bfloat16 and r.dtype == out.dtype == torch.float32
+    key = (M, N, K)
+    # Extended tiles were measured with the original (M, N) grid.
+    extended_grid = extended_tiles and key in _EXTENDED_PIPELINE["gemm_add"]
+    group_m = 0
+    if grouped and not extended_grid and tuned and pipeline and M >= 384 * 26 and N == 320 and K in (320, 864):
+        group_m = 8 if K == 320 and M >= 768 * 26 else 1
+
+    def grid(meta):
+        tiles_m = triton_cdiv(M, meta["BM"])
+        tiles_n = triton_cdiv(N, meta["BN"])
+        return (tiles_m * tiles_n,) if group_m else (tiles_m, tiles_n)
+
+    _launch("gemm_add", grid,
+            (a, W, r, out, M, a.stride(0), r.stride(0), out.stride(0)), key,
+            tuned=tuned, extended_tiles=extended_tiles, K=K, N=N, PIPELINE=pipeline, GROUP_M=group_m)
     return out
 
 
 def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, Kc=None, Vc=None, *,
-        prenorm: bool = False, gid=None, cache_slots: int = 0, pipeline: bool = False, tuned: bool = False):
+        prenorm: bool = False, gid=None, cache_slots: int = 0, pipeline: bool = False, tuned: bool = False,
+        wider: bool = False, extended_tiles: bool = False):
     """-> q [M, H, D]; and k, v either written into the time cache at row n (Kc / Vc [M, H, T, D], ROPE)
     or returned [M, H, D] (space)."""
     import torch
     M, K = x.shape
     D = W.shape[0] // (3 * H)
+    if (wider and tuned and prenorm and pipeline and M >= 384 * 26 and (K, H, D) == (320, 5, 64)
+            and x.dtype == W.dtype == torch.bfloat16 and x.is_contiguous() and W.is_contiguous()
+            and (Kc is None or Kc.dtype == torch.float8_e4m3fn)):
+        from .wide_qkv import qkv as wide_qkv
+        return wide_qkv(x, W, qn, kn, qk_eps, cos, sin, n_ptr, Kc, Vc, gid, cache_slots)
     q = torch.empty(M, H, D, device=x.device, dtype=torch.bfloat16)
     rope = Kc is not None
     if rope:
@@ -340,12 +397,18 @@ def qkv(x, wn, eps, W, qn, kn, qk_eps, H: int, cos=None, sin=None, n_ptr=None, K
     else:
         assert rope and cache_slots > 0 and M == gid.numel() * cache_slots and Kc.shape == Vc.shape
         cache_rows = Kc.shape[0]
+    tuned_key = None
     if tuned and rope:
-        tuned = (cache_slots == 26 and Kc.shape[2] == 245 and Kc.dtype == Vc.dtype == torch.bfloat16)
+        stable_layout = cache_slots == 26 and Kc.shape[2] == 245
+        fp8_pin = extended_tiles and Kc.dtype == Vc.dtype == torch.float8_e4m3fn
+        tuned = stable_layout and (Kc.dtype == Vc.dtype == torch.bfloat16 or fp8_pin)
+        if fp8_pin:
+            tuned_key = (M, 1, "fp8")
     _launch("qkv", lambda m: (triton_cdiv(M, m["BM"]), 3 * H),
             (x, wn, W, qn, kn, cos, sin, n_ptr, q, ko, vo, gid, M, eps, qk_eps, x.stride(0),
              q.stride(0), q.stride(1), skm, skh, skt, svm, svh, svt), (M, int(rope)),
             tuned=tuned and prenorm and (K, H, D) == (320, 5, 64) and x.dtype == W.dtype == torch.bfloat16,
+            extended_tiles=extended_tiles, tuned_key=tuned_key,
             K=K, H=H, D=D, ROPE=rope, PRENORM=prenorm, CACHE_SLOTS=cache_slots, CACHE_ROWS=cache_rows,
             PIPELINE=pipeline)
     return (q, None, None) if rope else (q, ko, vo)
@@ -376,47 +439,55 @@ def register_ops():
 
     @torch.library.custom_op(f"{lib}::f_norm_gemm", mutates_args=(),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, bool swiglu, "
-                                    "bool prenorm=False, bool pipeline=False, bool tuned=False) -> Tensor")
-    def _ng(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False):
-        return norm_gemm(x, wn, eps, W, swiglu, prenorm=prenorm, pipeline=pipeline, tuned=tuned)
+                                    "bool prenorm=False, bool pipeline=False, bool tuned=False, "
+                                    "bool extended_tiles=False) -> Tensor")
+    def _ng(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False, extended_tiles=False):
+        return norm_gemm(x, wn, eps, W, swiglu, prenorm=prenorm, pipeline=pipeline, tuned=tuned,
+                         extended_tiles=extended_tiles)
 
     @_ng.register_fake
-    def _(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False):
+    def _(x, wn, eps, W, swiglu, prenorm=False, pipeline=False, tuned=False, extended_tiles=False):
         return x.new_empty(x.shape[0], W.shape[0] // 2 if swiglu else W.shape[0], dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_gemm_add", mutates_args=(),
-                             schema="(Tensor a, Tensor W, Tensor r, bool pipeline=False, bool tuned=False) -> Tensor")
-    def _ga(a, W, r, pipeline=False, tuned=False):
-        return gemm_add(a, W, r, pipeline=pipeline, tuned=tuned)
+                             schema="(Tensor a, Tensor W, Tensor r, bool pipeline=False, bool tuned=False, "
+                                    "bool grouped=False, bool extended_tiles=False) -> Tensor")
+    def _ga(a, W, r, pipeline=False, tuned=False, grouped=False, extended_tiles=False):
+        return gemm_add(a, W, r, pipeline=pipeline, tuned=tuned, grouped=grouped, extended_tiles=extended_tiles)
 
     @_ga.register_fake
-    def _(a, W, r, pipeline=False, tuned=False):
+    def _(a, W, r, pipeline=False, tuned=False, grouped=False, extended_tiles=False):
         return r.new_empty(a.shape[0], W.shape[0])
 
     @torch.library.custom_op(f"{lib}::f_qkv_time", mutates_args=("Kc", "Vc"),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
                                     "int H, Tensor cos, Tensor sin, Tensor n, Tensor(a!) Kc, Tensor(b!) Vc, "
                                     "bool prenorm=False, Tensor? gid=None, int cache_slots=0, "
-                                    "bool pipeline=False, bool tuned=False) -> Tensor")
+                                    "bool pipeline=False, bool tuned=False, bool wider=False, "
+                                    "bool extended_tiles=False) -> Tensor")
     def _qt(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False, gid=None, cache_slots=0,
-            pipeline=False, tuned=False):
+            pipeline=False, tuned=False, wider=False, extended_tiles=False):
         return qkv(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=prenorm,
-                   gid=gid, cache_slots=cache_slots, pipeline=pipeline, tuned=tuned)[0]
+                   gid=gid, cache_slots=cache_slots, pipeline=pipeline, tuned=tuned, wider=wider,
+                   extended_tiles=extended_tiles)[0]
 
     @_qt.register_fake
     def _(x, wn, eps, W, qn, kn, qk_eps, H, cos, sin, n, Kc, Vc, prenorm=False, gid=None, cache_slots=0,
-          pipeline=False, tuned=False):
+          pipeline=False, tuned=False, wider=False, extended_tiles=False):
         return x.new_empty(x.shape[0], H, W.shape[0] // (3 * H), dtype=torch.bfloat16)
 
     @torch.library.custom_op(f"{lib}::f_qkv_space", mutates_args=(),
                              schema="(Tensor x, Tensor wn, float eps, Tensor W, Tensor qn, Tensor kn, float qk_eps, "
-                                    "int H, bool prenorm=False, bool pipeline=False, bool tuned=False) "
-                                    "-> (Tensor, Tensor, Tensor)")
-    def _qs(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False):
-        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=prenorm, pipeline=pipeline, tuned=tuned)
+                                    "int H, bool prenorm=False, bool pipeline=False, bool tuned=False, bool wider=False, "
+                                    "bool extended_tiles=False) -> (Tensor, Tensor, Tensor)")
+    def _qs(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False, wider=False,
+            extended_tiles=False):
+        return qkv(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=prenorm, pipeline=pipeline, tuned=tuned, wider=wider,
+                   extended_tiles=extended_tiles)
 
     @_qs.register_fake
-    def _(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False):
+    def _(x, wn, eps, W, qn, kn, qk_eps, H, prenorm=False, pipeline=False, tuned=False, wider=False,
+          extended_tiles=False):
         D = W.shape[0] // (3 * H)
         e = lambda: x.new_empty(x.shape[0], H, D, dtype=torch.bfloat16)  # noqa: E731
         return e(), e(), e()

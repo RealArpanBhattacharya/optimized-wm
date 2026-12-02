@@ -3,15 +3,15 @@
  "files": {
   "engine.py": {
    "source": "src/tisc_traj/fastgen/engine.py",
-   "sha256": "66dd665790eaf1095468e958513523abf8a259f7659828de852a8f0abbf30e3b"
+   "sha256": "a60250f4f865e918cdd7dad0da702ef32ecc7492c0d999bb551e7f583b71cd6e"
   },
   "fast.py": {
    "source": "src/tisc_traj/fastgen/fast.py",
-   "sha256": "818df8008feaa58c939c196fba1f3abe63dde059e5179d99055883298d798d3e"
+   "sha256": "da907fc0b0766b19733e12021f7cfa23397dfcfef8efd633e97f1af36d0faabc"
   },
   "graphs.py": {
    "source": "src/tisc_traj/fastgen/graphs.py",
-   "sha256": "7cc39c7a6984dcaa6e25edcb3903494423fc3b9f0993d1c6c6e7b5b1213ca3f0"
+   "sha256": "ded495b992d07541961128bec6732434fd6c55d42b00ca073b362bc85e876b17"
   },
   "kernels.py": {
    "source": "src/tisc_traj/fastgen/kernels.py",
@@ -23,11 +23,11 @@
   },
   "fused.py": {
    "source": "src/tisc_traj/fastgen/fused.py",
-   "sha256": "b09a624f62618528ecaeccc2b50cbb75e9135a02070177c98494e9c14b89bf03"
+   "sha256": "06584a5ded8e5f02bd5d784d3196694f52af247f7f3045b38b0472c02204482a"
   },
   "fused_engine.py": {
    "source": "src/tisc_traj/fastgen/fused_engine.py",
-   "sha256": "9922a69cbbf651d7dcda98f88aa4a3d4cd7d50833dabc8bc23a35de8227f074b"
+   "sha256": "65c651ffb38249b3730fa626b2b6d4c5f94f8595e33f5b9847d32c3d1be35ec1"
   },
   "fp8_projection.py": {
    "source": "src/tisc_traj/fastgen/fp8_projection.py",
@@ -36,6 +36,22 @@
   "sample_agents.py": {
    "source": "src/tisc_traj/fastgen/sample_agents.py",
    "sha256": "d0f417358f5f34a3b415af06ce69ec81ecb807394944b3f7d786b65f1a8fc351"
+  },
+  "grouped_attention.py": {
+   "source": "src/tisc_traj/fastgen/grouped_attention.py",
+   "sha256": "1c84a654ece5884fcc7d8e5970788341c5a2f1b66ad76cd7ac3fed9e95f25eb6"
+  },
+  "rmsnorm.py": {
+   "source": "src/tisc_traj/fastgen/rmsnorm.py",
+   "sha256": "cbe7242e90112817a455fbf8531543abc4103fa3da7a25e89c7aedf74c51b998"
+  },
+  "row_writes.py": {
+   "source": "src/tisc_traj/fastgen/row_writes.py",
+   "sha256": "e7575c61fa4a831dcc4c96bc3dc160bee7c4649866c2731be64fa457d8a2aaae"
+  },
+  "wide_qkv.py": {
+   "source": "src/tisc_traj/fastgen/wide_qkv.py",
+   "sha256": "a57aacbf27ac05cd24c40543d9974262c09df90e3db8a106c00f3ee157350124"
   }
  },
  "assets": {

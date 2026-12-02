@@ -134,7 +134,7 @@ class Engine:
                 x = h.view(Bn, 1, N, d)
         return x, pf
 
-    def emission(self, row: dict, k: dict):
+    def emission(self, row: dict, k: dict, *, position_embedding=None):
         """The emission block [B, N, D], exactly as the vendored `step` builds it."""
         import torch
         m, MO = self.m, self.MO
@@ -142,7 +142,9 @@ class Engine:
         Bn = row["emit_tokens"].shape[0]
         ident = k["ident"]
         emit_ids = m._token_ids(row["emit_tokens"].unsqueeze(1), row["emit_ok"].unsqueeze(1))[:, 0]
-        emis = ident[:, :E] + m.tok(emit_ids) + m.pos_mlp(MO.normalise_positions(row["emit_pos"]))
+        if position_embedding is None:
+            position_embedding = m.pos_mlp(MO.normalise_positions(row["emit_pos"]))
+        emis = ident[:, :E] + m.tok(emit_ids) + position_embedding
         filled = row.get("emit_filled", row["emit_ok"])
         emis = emis * filled.to(emis.dtype).unsqueeze(-1)
         e_parts = [emis]

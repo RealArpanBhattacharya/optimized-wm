@@ -18,13 +18,17 @@ KEYS = ("pos", "T_hat", "term", "tokens", "ok", "term_prob", "nonterm", "event",
         "force_resid", "hist_rows")
 
 
-def _expand(b: dict, B: int, dev) -> dict:
+def _expand(b: dict, B: int, dev, *, broadcast: bool = False) -> dict:
     import torch
+    if broadcast:
+        return {k: (v.to(dev).expand(B, *v.shape[1:])
+                    if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == 1 else v) for k, v in b.items()}
     return {k: (v.expand(B, *v.shape[1:]).contiguous().to(dev)
                 if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == 1 else v) for k, v in b.items()}
 
 
-def query(rt, plays: list[int], B: int = 1, spec: dict | None = None, truth_rows: int = 0) -> tuple:
+def query(rt, plays: list[int], B: int = 1, spec: dict | None = None, truth_rows: int = 0,
+          *, broadcast: bool = False) -> tuple:
     """-> (batch, hist, compiled force) for len(plays) == 1 repeated B times, or several plays x 1.
     Mirrors `sim.runtime.Runtime.rollout`'s input construction (history, ForceSpec compile)."""
     import torch
@@ -33,7 +37,7 @@ def query(rt, plays: list[int], B: int = 1, spec: dict | None = None, truth_rows
     from sim._vendor import vocab as V
     batch = DA.collate([rt.ds["val"][i] for i in plays], n_emit=23)
     if len(plays) == 1:
-        batch = _expand(batch, B, rt.dev)
+        batch = _expand(batch, B, rt.dev, broadcast=broadcast)
     hist, start_phase, R = None, V.PHASE_START, 0
     if truth_rows:
         if len(plays) != 1:

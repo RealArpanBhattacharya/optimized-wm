@@ -21,6 +21,7 @@ in each arm. All timed GPUs were H100 80 GB HBM3.
 | BF16, pipelined projections and stable KV | 1 | 0.895 s | 0.627 s | 0.727 s | Pass | Pass | Pass |
 | Pipelined BF16 projections and FP8 KV | 1 | 0.882 s | 0.581 s | 0.661 s | Pass | Pass | Pass |
 | Tuned BF16 projections, FP8 KV, fused sampling | 1 | 0.901 s | 0.561 s | 0.642 s | Pass | Pass | Pass |
+| Grouped attention and projections, shared first row | 1 | 0.889 s | 0.502 s | 0.579 s | Pass | Pass | Pass |
 | BF16 pipeline and stable KV, sharded 500 + 500 | 2 | 0.473 s | 0.373 s | 0.437 s | Pass | Pass | Pass |
 
 In the BF16 pipelined run, generated rows increased from 2.035 million to
@@ -28,14 +29,19 @@ In the BF16 pipelined run, generated rows increased from 2.035 million to
 3,009 validation plays. The pilot and candidate generate independently
 with the same seed policy.
 
-The tuned configuration reduced mean latency by 37.8% and came within 71 ms
-of the 0.490 s single-H100 target. The two-H100 candidate reduced mean latency
-by 21.0% against its two-H100 pilot and reached the absolute 0.490 s target.
+The first tuned configuration reduced mean latency by 37.8%. The grouped
+configuration reduced it by 43.5% and came within 12 ms of the 0.490 s
+single-H100 target. The two-H100 candidate reduced mean latency by 21.0%
+against its two-H100 pilot.
 
 FP8 KV passed history replay when ordinary rollouts and history replay used the
 same graph path. The FP8 projection and KV combination took 1.124 s and
 failed distribution and history replay. FP16 residuals with FP8 KV took 0.553 s
 and also failed both checks.
+
+A later run with the custom normalization enabled on both projection paths,
+extended tiles, and compaction checks every two rows reached 0.483 s. It
+failed the distribution gate for rollout lengths and frame-10 position means.
 
 ## Runtime changes
 
@@ -51,6 +57,11 @@ and also failed both checks.
 | `plain_rollouts` | Specializes the graph for requests without history, forced agent coordinates, or forced events. Legality and terminal masks still apply. |
 | `fused_sampling` | Samples player and ball tokens directly from their masked logits and reuses the original random draws. |
 | `fp16` residuals | Store residual activations in FP16 with FP32 projection accumulation. This precision experiment failed rollout checks. |
+| `shared_snap`, `broadcast_inputs`, `reuse_pos_embedding` | Compute the common first grid once, transfer one copy of repeated play inputs, and reuse each sampled position's embedding in the following row. |
+| `grouped` and `split` attention | Run multiple temporal heads per block. The split kernel handles the shared prefix in the first tile and uses the same per-head reductions in later tiles. |
+| `grouped_projections`, `wide_qkv`, `extended_tiles` | Improve residual projection tile order, compute two QKV heads in a projection tile, and apply measured launch settings at more batch sizes. |
+| `fast_norm_ffn` | Use the row-tiled BF16 normalization kernel before feed-forward projections and retain the original attention normalization. |
+| `async_compaction`, `fused_row_writes`, `packed_replies` | Use a fixed-size live-index gather, fuse the row's state and output writes, and pack bounded integer arrays across the worker queue. The coordinator restores the original dtypes within the existing timed request. |
 
 The supplied fused engine remains the default for existing callers. The
 benchmark's first candidate uses `triton-prenorm`, shared prefix and
@@ -90,13 +101,23 @@ modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
   --projection triton-pipeline --kv-cache fp8 --stable-kv --fine-buckets --no-plain-rollouts
 ```
 
-The fastest passing single-H100 configuration adds the measured projection
-tiles and fused token sampling:
+The 0.561 s configuration adds measured projection tiles and fused token sampling:
 
 ```bash
 modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
   --projection triton-tuned --kv-cache fp8 --stable-kv --fine-buckets \
   --no-plain-rollouts --fused-sampling
+```
+
+The 0.502 s configuration shares the first grid calculation across futures,
+broadcasts repeated inputs, and uses grouped attention and wider projections:
+
+```bash
+modal run --env main src/tisc_traj/fastgen/modal_app.py::stage6_experiment \
+  --projection triton-tuned --kv-cache fp8 --stable-kv --fine-buckets \
+  --no-plain-rollouts --fused-sampling --attention-backend grouped \
+  --grouped-projections --wide-qkv --shared-snap --broadcast-inputs \
+  --async-compaction --reuse-pos-embedding
 ```
 
 To isolate the original FP8 precision experiments:

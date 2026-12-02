@@ -237,6 +237,8 @@ def _is_shared(batch: dict, hist: dict | None) -> bool:
         v = batch.get(k)
         if torch.is_tensor(v) and v.shape[0] > 1:
             v0 = v[:, 0] if k == "pos" else v
+            if v0.stride(0) == 0:
+                v0 = v0[:1]
             if not bool((v0 == v0[:1]).all()):
                 return False
     if hist is not None:

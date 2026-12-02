@@ -33,7 +33,7 @@ def _pool_rows(b: int) -> tuple[int, int]:
 
 
 def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_q, engine: str = "graph",
-            engine_options: dict | None = None, require_h100: bool = False):
+            engine_options: dict | None = None, require_h100: bool = False, packed_replies: bool = False):
     import sys
     sys.path.insert(0, "/root")
     import torch
@@ -54,6 +54,15 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
             ge = FG.FusedGraphEngine(rt.model, rt.cb, **options)
         else:
             ge = GR.GraphEngine(rt.model, rt.cb, **options)
+        integer_dtypes = {}
+        if packed_replies:
+            # Graph results write lengths in [0, h_cap] and codes in their vocabulary, with -1 for padding.
+            if ge.h_cap <= torch.iinfo(torch.int16).max:
+                integer_dtypes["T_hat"] = torch.int16
+            if ge.V.N_TERM - 1 <= torch.iinfo(torch.int8).max:
+                integer_dtypes["term"] = torch.int8
+            if ge.V.N_EVENT - 1 <= torch.iinfo(torch.int8).max:
+                integer_dtypes["event"] = torch.int8
         w_un = ge.warmup(b_local, forced=False)
         w_fo = ge.warmup(b_local, forced=True)
         resp_q.put({"ready": rank, "env": env, "load_compile_s": round(time.time() - t0, 1),
@@ -76,18 +85,29 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
                 resp_q.put({"rank": rank, "checks": VA.part_c(rt, None, None, gen=gen, max_b=b_local)})
                 continue
             lo, hi = msg["shard"]
-            batch, hist, comp = PY.query(rt, [msg["play"]], hi - lo, msg.get("spec"), msg.get("truth_rows", 0))
+            batch, hist, comp = PY.query(rt, [msg["play"]], hi - lo, msg.get("spec"), msg.get("truth_rows", 0),
+                                         broadcast=ge.broadcast_inputs)
             sid = torch.arange(lo, hi, device=ge.dev)
             torch.cuda.synchronize()
             t1 = time.perf_counter()
             o = ge.generate(batch, seed=msg["seed"], sample_id=sid, hist=hist, force=comp)
             torch.cuda.synchronize()
             gpu_s = time.perf_counter() - t1
-            out = {"rank": rank, "gpu_s": gpu_s, "rows": int(o["T_hat"].max()), "buckets": o["buckets"]}
-            if msg.get("want_arrays"):
-                out["arrays"] = {"T_hat": o["T_hat"].cpu().numpy(), "term": o["term"].cpu().numpy(),
-                                 "event": o["event"].cpu().numpy(),
-                                 "pos_frames": o["pos"][:, [10, 20, 40]].cpu().numpy()}
+            out = {"rank": rank, "gpu_s": gpu_s, "buckets": o["buckets"]}
+            want_arrays = msg.get("want_arrays")
+            if not packed_replies or not want_arrays:
+                out["rows"] = int(o["T_hat"].max())
+            if want_arrays:
+                arrays = {}
+                for key in ("T_hat", "term", "event"):
+                    tensor = o[key]
+                    if key in integer_dtypes:
+                        tensor = tensor.to(integer_dtypes[key])
+                    arrays[key] = tensor.cpu().numpy()
+                arrays["pos_frames"] = o["pos"][:, [10, 20, 40]].cpu().numpy()
+                out["arrays"] = arrays
+                if packed_replies:
+                    out["rows"] = int(arrays["T_hat"].max())
             resp_q.put(out)
         except Exception:
             import traceback
@@ -96,10 +116,11 @@ def _worker(rank: int, model_dir: str, data_dir: str, b_local: int, req_q, resp_
 
 class MultiGPU:
     def __init__(self, model_dir: Path, data_dir: Path, n_gpu: int, n_total: int = 1000, engine: str = "graph",
-                 *, engine_options: dict | None = None, require_h100: bool = False):
+                 *, engine_options: dict | None = None, require_h100: bool = False, packed_replies: bool = False):
         import torch.multiprocessing as mp
         ctx = mp.get_context("spawn")
         self.n_gpu, self.n_total = n_gpu, n_total
+        self.packed_replies = packed_replies
         self.shards = shards(n_total, n_gpu)
         b_local = max(hi - lo for lo, hi in self.shards)
         self.req = [ctx.Queue() for _ in range(n_gpu)]
@@ -107,7 +128,7 @@ class MultiGPU:
         self.procs, self.ready = [], []
         for g in range(n_gpu):                     # sequential: later workers hit the Inductor cache
             p = ctx.Process(target=_worker, args=(g, str(model_dir), str(data_dir), b_local, self.req[g], self.resp,
-                                                 engine, engine_options, require_h100), daemon=True)
+                                                 engine, engine_options, require_h100, packed_replies), daemon=True)
             p.start()
             self.procs.append(p)
             r = self.resp.get()
@@ -122,6 +143,11 @@ class MultiGPU:
             self.req[g].put({"play": play, "seed": seed, "spec": spec, "truth_rows": truth_rows,
                              "shard": self.shards[g], "want_arrays": want_arrays})
         parts = sorted((self.resp.get() for _ in range(self.n_gpu)), key=lambda r: r.get("rank", 0))
+        if self.packed_replies:
+            for part in parts:
+                if "arrays" in part:
+                    for key in ("T_hat", "term", "event"):
+                        part["arrays"][key] = part["arrays"][key].astype(np.int64, copy=False)
         wall = time.perf_counter() - t0
         errs = [p["error"] for p in parts if "error" in p]
         if errs:
@@ -141,14 +167,16 @@ class MultiGPU:
 
 def run(model_dir: Path, data_dir: Path, n_gpu: int, ids: list[int], n: int = 1000, engine: str = "graph",
         seed_sets: tuple = (7,), checks: bool = True, variants: bool = True,
-        engine_options: dict | None = None, require_h100: bool = False) -> dict:
+        engine_options: dict | None = None, require_h100: bool = False, packed_replies: bool = False) -> dict:
     """Latency of 1,000-future queries on n_gpu GPUs for every play in `ids` (+ variants), the futures'
     summaries for the distribution gate, and the forcing checks on GPU 0's engine."""
     from fastgen import stats as ST
     t0 = time.time()
     mg = MultiGPU(model_dir, data_dir, n_gpu, n, engine=engine,
-                  engine_options=engine_options, require_h100=require_h100)
+                  engine_options=engine_options, require_h100=require_h100, packed_replies=packed_replies)
     rep = {"n_gpu": n_gpu, "engine": engine, "shards": mg.shards, "ready": mg.ready, "startup_s": round(time.time() - t0, 1)}
+    if packed_replies:
+        rep["packed_replies"] = True
     mg.query(ids[0], seed=1)                                   # one warm query (lazy buckets, allocator)
     rep["by_seed_set"] = {}
     for ss in seed_sets[1:]:                                   # extra seed sets: summaries only (floors)

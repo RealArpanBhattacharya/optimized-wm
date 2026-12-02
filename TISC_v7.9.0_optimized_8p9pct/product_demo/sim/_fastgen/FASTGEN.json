@@ -1,0 +1,39 @@
+{
+ "commit": "e268788ddb2913064194b8159bb5f4d7823ff580",
+ "files": {
+  "engine.py": {
+   "source": "src/tisc_traj/fastgen/engine.py",
+   "sha256": "66dd665790eaf1095468e958513523abf8a259f7659828de852a8f0abbf30e3b"
+  },
+  "fast.py": {
+   "source": "src/tisc_traj/fastgen/fast.py",
+   "sha256": "818df8008feaa58c939c196fba1f3abe63dde059e5179d99055883298d798d3e"
+  },
+  "graphs.py": {
+   "source": "src/tisc_traj/fastgen/graphs.py",
+   "sha256": "b668c88091fa751f094da03dddbce2647a5800a1fd5e2a6ecf71b7cb9751a115"
+  },
+  "kernels.py": {
+   "source": "src/tisc_traj/fastgen/kernels.py",
+   "sha256": "a96dd979de155a66fe33249e30c1f2455b5ec75d82356d9b5df0ead3b67d0b9c"
+  },
+  "sampling.py": {
+   "source": "src/tisc_traj/fastgen/sampling.py",
+   "sha256": "f17882ee7f21b35f0b90a4e985b708ccb0e56cdb3f5fd81eb1879b4790e09b73"
+  },
+  "fused.py": {
+   "source": "src/tisc_traj/fastgen/fused.py",
+   "sha256": "db3ce2c86133b5d946ae3d2eb139a9908445d385b7371a838f910f822fb2973c"
+  },
+  "fused_engine.py": {
+   "source": "src/tisc_traj/fastgen/fused_engine.py",
+   "sha256": "4b1f4c896df6e7f153d4c35224f6bece828e36d786574010f782806ba19a3ec3"
+  }
+ },
+ "assets": {
+  "fused_configs.json": {
+   "source": "src/tisc_traj/fastgen/fused_configs.json",
+   "sha256": "ba4cb0610d71b71615b7216ffe1f8f8a64ae6e71454525f1103add4daab1e6f8"
+  }
+ }
+}

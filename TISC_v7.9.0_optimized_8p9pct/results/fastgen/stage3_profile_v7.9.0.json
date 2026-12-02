@@ -1,0 +1,188 @@
+{
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "load_s": 3.74,
+  "h_cap": 240,
+  "allow_tf32_default": false,
+  "mem_total_gb": 85.0,
+  "n_params": 23131968
+ },
+ "compiled": true,
+ "warmup_s": 104.2,
+ "compiled_rng_equal": true,
+ "replay_ms": {
+  "b1000_pool0": 15.323,
+  "b512_pool0": 7.961,
+  "b512_pool1": 7.969,
+  "b256_pool0": 4.393,
+  "b256_pool1": 4.359,
+  "b128_pool0": 2.408,
+  "b128_pool1": 2.399,
+  "b64_pool0": 1.602,
+  "b64_pool1": 1.601,
+  "b32_pool0": 1.187,
+  "b32_pool1": 1.189,
+  "b16_pool0": 1.023,
+  "b16_pool1": 1.023,
+  "b8_pool0": 0.928,
+  "b8_pool1": 0.927,
+  "b4_pool0": 0.835,
+  "b4_pool1": 0.835
+ },
+ "eager_row_gpu_ms": 15.225,
+ "n_kernels": 351,
+ "top": [
+  {
+   "name": "_decode_attn",
+   "count": 8,
+   "ms": 4.332
+  },
+  {
+   "name": "nvjet_tst_64x512_64x2_1x2_h_bz_coopB_TNT",
+   "count": 32,
+   "ms": 1.186
+  },
+  {
+   "name": "triton_poi_fused_mul_silu_18",
+   "count": 16,
+   "ms": 1.182
+  },
+  {
+   "name": "triton_poi_fused__to_copy_15",
+   "count": 15,
+   "ms": 1.054
+  },
+  {
+   "name": "nvjet_tst_192x208_64x4_1x2_h_bz_coopB_TNT",
+   "count": 16,
+   "ms": 0.893
+  },
+  {
+   "name": "void pytorch_flash::flash_fwd_kernel<Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::bfloat16_t, Flash_kernel_traits<64, 128",
+   "count": 7,
+   "ms": 0.828
+  },
+  {
+   "name": "sm80_xmma_gemm_f32f32_f32f32_f32_tn_n_tilesize128x64x8_stage3_warpsize2x2x1_ffma_aligna4_alignc4_execute_kernel__5x_cublas",
+   "count": 5,
+   "ms": 0.549
+  },
+  {
+   "name": "nvjet_tst_192x208_64x4_1x1_v_bz_coopB_TNT",
+   "count": 16,
+   "ms": 0.508
+  },
+  {
+   "name": "void at::native::index_elementwise_kernel<128, 4, at::native::index_copy_kernel_impl<at::native::OpaqueType<2> >(at::TensorIterator&, long, ",
+   "count": 32,
+   "ms": 0.484
+  },
+  {
+   "name": "triton_poi_fused_add_index_mul_sub_13",
+   "count": 8,
+   "ms": 0.33
+  },
+  {
+   "name": "triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_24",
+   "count": 7,
+   "ms": 0.323
+  },
+  {
+   "name": "triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_23",
+   "count": 8,
+   "ms": 0.285
+  },
+  {
+   "name": "triton_red_fused__scaled_dot_product_flash_attention__to_copy_mean_pow_20",
+   "count": 8,
+   "ms": 0.26
+  },
+  {
+   "name": "triton_poi_fused_mm_16",
+   "count": 8,
+   "ms": 0.252
+  },
+  {
+   "name": "triton_poi_fused_mm_22",
+   "count": 8,
+   "ms": 0.25
+  },
+  {
+   "name": "sm80_xmma_gemm_f32f32_f32f32_f32_tn_n_tilesize128x128x8_stage3_warpsize2x2x1_ffma_aligna4_alignc4_execute_kernel__5x_cublas",
+   "count": 2,
+   "ms": 0.245
+  },
+  {
+   "name": "triton_red_fused__scaled_dot_product_flash_attention__to_copy_mean_pow_21",
+   "count": 8,
+   "ms": 0.242
+  },
+  {
+   "name": "triton_per_fused__to_copy_mean_mul_pow_rsqrt_19",
+   "count": 8,
+   "ms": 0.224
+  },
+  {
+   "name": "triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_17",
+   "count": 8,
+   "ms": 0.207
+  },
+  {
+   "name": "triton_red_fused__softmax__to_copy_copy_cumsum_masked_fill_29",
+   "count": 1,
+   "ms": 0.158
+  },
+  {
+   "name": "fmha_cutlassF_bf16_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::arch::Sm80, true, 64, 64, 64,",
+   "count": 2,
+   "ms": 0.135
+  },
+  {
+   "name": "triton_poi_fused__scaled_dot_product_efficient_attention_cat_36",
+   "count": 1,
+   "ms": 0.134
+  },
+  {
+   "name": "triton_poi_fused__to_copy_index_put_28",
+   "count": 1,
+   "ms": 0.132
+  },
+  {
+   "name": "triton_red_fused__to_copy_mean_pow_11",
+   "count": 8,
+   "ms": 0.124
+  },
+  {
+   "name": "triton_poi_fused_gelu_7",
+   "count": 6,
+   "ms": 0.118
+  },
+  {
+   "name": "triton_red_fused__to_copy_mean_pow_12",
+   "count": 8,
+   "ms": 0.098
+  },
+  {
+   "name": "triton_poi_fused__to_copy_14",
+   "count": 1,
+   "ms": 0.085
+  },
+  {
+   "name": "triton_poi_fused_cat_25",
+   "count": 1,
+   "ms": 0.067
+  },
+  {
+   "name": "triton_per_fused__to_copy_add_mean_mul_pow_rsqrt_26",
+   "count": 1,
+   "ms": 0.046
+  },
+  {
+   "name": "sm80_xmma_gemm_f32f32_f32f32_f32_tn_n_tilesize128x32x8_stage3_warpsize2x2x1_ffma_aligna4_alignc4_execute_kernel__5x_cublas",
+   "count": 3,
+   "ms": 0.044
+  }
+ ]
+}

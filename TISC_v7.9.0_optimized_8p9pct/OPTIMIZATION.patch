@@ -1,0 +1,374 @@
+--- a/src/tisc_traj/fastgen/graphs.py
++++ b/src/tisc_traj/fastgen/graphs.py
+@@ -1,12 +1,12 @@
+ """STAGE 3: THE CUDA-GRAPH ENGINE. `fast.py`'s numerics and RNG (bf16 GEMMs, fp32 residual, hashed
+ uniforms -- validated in stage 2) executed as ONE CUDA GRAPH PER ROW, with finished samples DROPPED at
+-power-of-two batch sizes.
++a geometric ladder of batch sizes (powers of two and 1.5x powers of two).
+ 
+ WHY: stage 2 is launch-bound -- ~22 ms/row flat from B 1 to 256 (~1,000 small kernels per row, each
+ paying Python + launch). A graph replays the whole row (trunk, last block, heads, sampling, forcing,
+ readout, bookkeeping) as one launch. Lockstep wastes 2.8x (stage 0: a 1,000-sample query runs to its
+-longest sample); dropping ended samples at 1,000 -> 512 -> 256 -> ... costs only 1.15x over perfect
+-compaction.
++longest sample); dropping ended samples at 1,024 -> 768 -> 512 -> 384 -> 256 -> ... wastes less on
++padding rows than a pure power-of-two ladder.
+ 
+ WHAT HAD TO CHANGE FOR STATIC SHAPES (everything a row reads is a fixed-address device tensor):
+   row index      n (cache row, RoPE position) and r (output row, RNG key, mask row) are 0-d device
+@@ -17,23 +17,13 @@
+   forcing        every slot's nearest legal codeword is computed each row and selected with
+                  `where(f_mask[r])` (no per-row Python list of forced slots); a forced event the same.
+                  Unforced queries use a graph without that work.
+-  relations      the ball-player relation features with DEVICE index tensors (the model's
+-                 `relation_features` indexes with Python lists -> host-to-device copies, not
+-                 capturable).
++  relations      the ball-player relation features with DEVICE index tensors.
+   outputs        engine-level buffers [B_max + 1, h_cap, ...]; each bucket row scatters into them
+                  by global sample id; row B_max is a scratch row for padding slots.
+ 
+-MEMORY: the KV cache lives in two ping-pong pools (a compaction gathers from one into the other).
+-A bucket of b samples in a pool of C sample-rows gets T_cap = min(h_cap + P, C // b) rows.
+-Defaults: pool A = 1,024 x 128, pool B = 512 x 245 (35 + 33 GB bf16 at 8 time blocks x 26 slots x 640).
+-The first bucket (<= 1,024) must drop below 512 alive by cache row 128 -- i.e. before row 123,
+-beyond the longest training play (T_MAX 120) and every forced route (capped at frame 120). A query
+-that would overflow raises (never silently truncates).
+-
+-SEMANTICS vs `fast.py`: identical per-row computation, so generated outputs agree in distribution
+-(and mostly bit-for-bit: the attention kernel and the gathered RoPE differ only in rounding). Rows
+-after a sample's own end: positions frozen at the end frame, phase frozen at the final phase,
+-event / ending probabilities 0 (the product reads only rows < T).
++MEMORY: the KV cache lives in two ping-pong pools (a compaction gathers the rows written so far of the
++alive samples from one into the other, in a single pass). A bucket of b samples in a pool of C
++sample-rows gets T_cap = min(h_cap + P, C // b) rows. A query that would overflow raises.
+ """
+ from __future__ import annotations
+ 
+@@ -51,6 +41,64 @@
+     return b
+ 
+ 
++def _bucket_at_least(c: int, floor: int) -> int:
++    """Smallest ladder size >= c; ladder = floor * 2^k and 1.5 * floor * 2^k."""
++    b = floor
++    while True:
++        if b >= c:
++            return b
++        h = (b * 3) // 2
++        if b < h < 2 * b and h >= c:
++            return h
++        b *= 2
++
++
++def _ladder_below(floor: int, below: int):
++    out = []
++    b = floor
++    while b < below:
++        out.append(b)
++        h = (b * 3) // 2
++        if b < h < 2 * b and h < below:
++            out.append(h)
++        b *= 2
++    return out
++
++
++# ---------------------------------------------------------------------- single-pass KV row gather
++_GATHER_KERNEL = None
++_GATHER_TRIED = False
++
++
++def _get_gather_kernel():
++    global _GATHER_KERNEL, _GATHER_TRIED
++    if _GATHER_TRIED:
++        return _GATHER_KERNEL
++    _GATHER_TRIED = True
++    try:
++        import triton
++        import triton.language as tl
++
++        @triton.jit
++        def _kv_gather_rows(src, dst, idx, NH, L, TS, TD, BLOCK: tl.constexpr):
++            pid0 = tl.program_id(0)
++            pid1 = tl.program_id(1)
++            i = pid0 // NH
++            j = pid0 % NH
++            s = tl.load(idx + i).to(tl.int64)
++            offs = pid1 * BLOCK + tl.arange(0, BLOCK)
++            m = offs < L
++            src_base = (s * NH + j) * TS
++            dst_base = (i.to(tl.int64) * NH + j) * TD
++            v = tl.load(src + src_base + offs, mask=m)
++            tl.store(dst + dst_base + offs, v, mask=m)
++
++        _GATHER_KERNEL = (_kv_gather_rows, triton)
++    except Exception:
++        _GATHER_KERNEL = None
++    return _GATHER_KERNEL
++
++
+ class GraphEngine:
+     def __init__(self, model, codebooks, *, h_cap: int, B_max: int = 1024, floor: int = 4,
+                  pool_rows=(1024 * 128, 512 * 245), compile: bool = True, compile_mode: str | None = None,
+@@ -70,27 +118,23 @@
+         self.N, self.E, self.H, self.dh, self.d = fe.N, fe.E, fe.H, fe.dh, fe.d
+         self.n_time = sum(w["time"] for w in fe.W)
+         dev, bf = self.dev, fe.bf
+-        # KV pools: [rows, N, H, dh] flat per (time block, K|V)
+         self.pool_rows = tuple(int(p) for p in pool_rows)
+         self.pools = [[[torch.empty(pr * self.N * self.H * self.dh, device=dev, dtype=bf) for _ in range(2)]
+                        for _ in range(self.n_time)] for pr in self.pool_rows]     # separate storages: no aliasing
+-        # relation-feature index tensors (device)
+         from importlib import import_module
+         RL = import_module(type(m).__module__.rsplit(".", 1)[0] + ".relations")
+         ball, off, dfn = RL.layout()
+         self.rel = {"ball": int(ball), "off": torch.as_tensor(off, device=dev),
+                     "dfn": torch.as_tensor(dfn, device=dev), "pl": torch.as_tensor(list(off) + list(dfn), device=dev),
+                     "S": float(RL.REL_SCALE)}
+-        # per-query tables (fixed shapes; filled per query)
+         V, E, H_ = self.V, self.E, self.h_cap
+         self.t_ev_mask = torch.zeros(H_, V.N_PHASE, V.N_EVENT, dtype=torch.bool, device=dev)
+         self.t_term_mask = torch.zeros(H_, V.N_PHASE, V.N_TERM, dtype=torch.bool, device=dev)
+         self.t_f_mask = torch.zeros(H_, E, dtype=torch.bool, device=dev)
+         self.t_f_xy = torch.zeros(H_, E, 2, device=dev)
+         self.t_f_ev = torch.full((H_,), -1, dtype=torch.long, device=dev)
+-        self.s_n = torch.zeros(1, dtype=torch.long, device=dev)          # cache row (= RoPE position)
+-        self.s_r = torch.zeros(1, dtype=torch.long, device=dev)          # output row (1-d: a 0-d index
+-        #                                                                     would .item() -> uncapturable)
++        self.s_n = torch.zeros(1, dtype=torch.long, device=dev)
++        self.s_r = torch.zeros(1, dtype=torch.long, device=dev)
+         self.s_seed = torch.zeros((), dtype=torch.long, device=dev)
+         self.s_invt = torch.ones((), device=dev)
+         self.trans = torch.as_tensor(V.TRANSITION, device=dev, dtype=torch.long)
+@@ -105,7 +149,6 @@
+                     "force_resid": torch.full((Bp, H_, E), float("nan"), device=dev),
+                     "T_hat": torch.full((Bp,), H_, dtype=torch.long, device=dev),
+                     "term": torch.zeros(Bp, dtype=torch.long, device=dev)}
+-        # per-sample replayed history (rows < s_R are teacher-forced inside the graph)
+         self.s_R = torch.zeros(1, dtype=torch.long, device=dev)
+         self.h = {"tokens": torch.zeros(Bp, H_, E, dtype=torch.long, device=dev),
+                   "ok": torch.zeros(Bp, H_, E, dtype=torch.bool, device=dev),
+@@ -113,18 +156,16 @@
+                   "event": torch.zeros(Bp, H_, dtype=torch.long, device=dev),
+                   "phase": torch.zeros(Bp, H_ + 1, dtype=torch.long, device=dev)}
+         self.graphs: dict = {}
++        self._fresh: dict = {}
+         self.gpool = torch.cuda.graph_pool_handle()
+-        # FUSION: the row's pure part compiled once with a dynamic batch (all bucket sizes share it)
+         from .kernels import register_ops
+         register_ops()
+         self.compiled = bool(compile)
+-        # tf32: the fp32 input encoders (position / relation / context MLPs) on tensor cores; the block
+-        # GEMMs are bf16 regardless. Process-wide flag (it is what the engine's numerics are validated with).
+         self.tf32 = bool(tf32)
+         if tf32:
+             torch.backends.cuda.matmul.allow_tf32 = True
+         self._core_fn = torch.compile(self._core, dynamic=True, mode=compile_mode) if compile else self._core
+-        self.pre = None                                   # (graph, state, cache) for the shared prefix
++        self.pre = None
+         self.capture_s = 0.0
+ 
+     # ------------------------------------------------------------------ buckets
+@@ -263,7 +304,7 @@
+         fe = self.fe
+         M = x.shape[0]
+         q, k, v = fe._qkv(w, x)
+-        c, s = fe.cos[self.s_n], fe.sin[self.s_n]                     # [1, dh/2]
++        c, s = fe.cos[self.s_n], fe.sin[self.s_n]
+         q, k = self._rope(q, c, s), self._rope(k, c, s)
+         import torch
+         o = torch.ops.fastgen.kv_attend(q, k, v, Kc, Vc, self.s_n)
+@@ -285,9 +326,7 @@
+         return torch.stack([x1 * c - x2 * s, x1 * s + x2 * c], dim=-1).flatten(-2).to(self.fe.bf)
+ 
+     def _row(self, st, cache, b: int, forced: bool):
+-        """One graphed row = the compiled pure part (`_core`) + an eager epilogue of in-place writes
+-        (output scatters, state updates: ~20 kernels; kept out of `torch.compile` so no input buffer
+-        is ever functionalised into a copy)."""
++        """One graphed row = the compiled pure part (`_core`) + an eager epilogue of in-place writes."""
+         import torch
+         c = self._core_fn(st, cache, forced)
+         o = self.out
+@@ -339,16 +378,16 @@
+         pos_now = st["pos_now"]
+         emit_pos = pos_now + fe.C_agents[torch.arange(E, device=self.dev), tok]
+         cur = st["cur_phase"]
+-        evm = self.t_ev_mask.index_select(0, r)[0]                         # [P, Ev]
++        evm = self.t_ev_mask.index_select(0, r)[0]
+         le = hd["event"].masked_fill(~evm[cur], float("-inf"))
+         ev = _icdf(le, _uniforms_t(self.s_seed, st["sid"], r, fe.streams_ev)[:, 0], self.s_invt)
+-        f_ev = self.t_f_ev.index_select(0, r)                              # [1]
++        f_ev = self.t_f_ev.index_select(0, r)
+         ev = torch.where(f_ev >= 0, f_ev.expand_as(ev), ev)
+         resid = None
+         if forced:
+-            fm = self.t_f_mask.index_select(0, r)                          # [1, E]
+-            tgt = self.t_f_xy.index_select(0, r)                           # [1, E, 2]
+-            dd = torch.linalg.norm((tgt - pos_now).unsqueeze(-2) - eng.Cp, dim=-1)   # [b, E, V]
++            fm = self.t_f_mask.index_select(0, r)
++            tgt = self.t_f_xy.index_select(0, r)
++            dd = torch.linalg.norm((tgt - pos_now).unsqueeze(-2) - eng.Cp, dim=-1)
+             ftok = dd.masked_fill(eng.bad_p, float("inf")).argmin(-1)
+             fpos = pos_now + eng.Cp[ftok]
+             tok = torch.where(fm, ftok, tok)
+@@ -356,10 +395,9 @@
+             resid = torch.where(fm, torch.linalg.norm(fpos - tgt, dim=-1), torch.full_like(fpos[..., 0], float("nan")))
+         ph_next = self.trans[cur, ev]
+         ok = torch.ones(b, E, dtype=torch.bool, device=self.dev)
+-        # ---- REPLAYED HISTORY (r < R): the sample's own recorded row, never re-sampled; cannot end
+         gid = st["gid"]
+         rr = r.expand(b)
+-        rep = r < self.s_R                                                 # [1] bool
++        rep = r < self.s_R
+         tok = torch.where(rep, self.h["tokens"][gid, rr], tok)
+         ok = torch.where(rep, self.h["ok"][gid, rr], ok)
+         emit_pos = torch.where(rep.view(1, 1, 1), self.h["pos"][gid, rr + 1], emit_pos)
+@@ -411,17 +449,17 @@
+         return False
+ 
+     def warmup(self, B0: int, forced: bool = False) -> float:
+-        """Capture every bucket graph a B0-sample query can visit -- (B0, pool 0) and every power of
+-        two below B0 (>= floor) in both pools -- so capture time is excluded from query latency."""
++        """Capture every bucket graph a B0-sample query can visit -- (B0, pool 0) and every ladder size
++        below B0 (>= floor) in both pools -- so capture time is excluded from query latency."""
+         t0 = time.time()
+-        self._prefix_graph()                 # the shared pre-snap rows' B-1 graph (else captured by query 1)
++        self._prefix_graph()
+         self.bucket(B0, 0, forced)
+-        b = self.floor
+-        while b < B0:
++        for b in _ladder_below(self.floor, B0):
+             for pool in (0, 1):
+                 if self.pool_rows[pool] // b > self.P:
+                     self.bucket(b, pool, forced)
+-            b *= 2
++                    self._fresh_state(b)
++        _get_gather_kernel()
+         return time.time() - t0
+ 
+     def generate(self, batch: dict, *, seed: int = 0, sample_id=None, hist: dict | None = None,
+@@ -453,7 +491,7 @@
+         if sample_id is None:
+             sample_id = torch.arange(B0, device=dev)
+         sample_id = torch.as_tensor(sample_id, device=dev).long()
+-        for k, v in self.out.items():                                   # reset the output buffers
++        for k, v in self.out.items():
+             v.fill_({"tokens": -1, "event": -1, "phase": V.PHASE_START, "force_resid": float("nan"),
+                      "T_hat": self.h_cap}.get(k, 0))
+         o = self.out
+@@ -477,8 +515,6 @@
+         st["T_hat"].fill_(self.h_cap)
+         st["term"].zero_()
+ 
+-        # ---- the replayed history -> per-sample tables (teacher-forced INSIDE the graph, so a no-edit
+-        #      branch replays through exactly the computation that generated its parent)
+         R = 0 if hist is None else int(hist["tokens"].shape[1])
+         self.s_R.fill_(R)
+         if R:
+@@ -495,7 +531,6 @@
+             self.h["event"][:B0, :R] = hist["event"].to(dev).long().clamp(min=0)
+             self.h["phase"][:B0, :R + 1] = hist["phase"].to(dev).long()
+ 
+-        # ---- the 5 pre-snap rows: trunk only, ONCE at B 1 when every sample shares the input (graphed)
+         pt = batch["pre_tokens"].to(dev).long()
+         pok = batch["pre_ok"].to(dev).bool()
+         ppos = batch["pre_pos"].to(dev).float()
+@@ -514,7 +549,7 @@
+             for (Kc, Vc), (K1, V1) in ((a, c) for a, c in zip(cache, c_pre) if a is not None):
+                 Kc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = K1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
+                 Vc.view(B0, N, self.H, T_cap, self.dh)[:, :, :, :P] = V1.view(1, N, self.H, -1, self.dh)[:, :, :, :P]
+-        else:                                                                   # several plays: eager at B0
++        else:
+             start = torch.full((B0,), V.PHASE_START, dtype=torch.long, device=dev)
+             none = torch.full((B0,), V.EVENT_NONE, dtype=torch.long, device=dev)
+             for k in range(P):
+@@ -532,7 +567,7 @@
+         st["prev_event"].fill_(V.EVENT_NONE)
+         st["bos"].zero_()
+ 
+-        # ---- graphed rows, dropping ended samples at power-of-two buckets
++        # ---- graphed rows, dropping ended samples at ladder buckets (pow2 and 1.5 x pow2)
+         n_alive = B0
+         log = [(0, B0)]
+         r = 0
+@@ -548,13 +583,13 @@
+                 n_alive = int(st["alive"].sum())
+                 if n_alive == 0:
+                     break
+-                nb = _pow2_at_least(n_alive, self.floor)
++                nb = _bucket_at_least(n_alive, self.floor)
+                 if nb < b:
+                     g, st, cache, T_cap, b, pool = self._compact(st, cache, b, pool, nb, P + r, forced)
+                     log.append((r, b))
+         self._finish(st, B0)
+         res = {k: v[:B0] for k, v in o.items()}
+-        nonterm = torch.zeros(B0 + 1, dtype=torch.bool, device=dev)      # last = scratch for padding
++        nonterm = torch.zeros(B0 + 1, dtype=torch.bool, device=dev)
+         nonterm.index_put_((st["gid"].clamp(max=B0),), st["alive"] & (st["gid"] < B0))
+         res["nonterm"] = nonterm[:B0]
+         res["hist_rows"] = R
+@@ -564,6 +599,29 @@
+                    if torch.is_tensor(v) else v for k, v in res.items()}
+         return res
+ 
++    def _fresh_state(self, nb: int) -> dict:
++        f = self._fresh.get(nb)
++        if f is None:
++            f = self._new_state(nb)
++            self._fresh[nb] = f
++        return f
++
++    def _gather_kv(self, x, x2, idx, b, nb, c, n_rows):
++        """x2[:c, :, :, :n_rows] = x[idx, :, :, :n_rows] (per sample view [s, N, H, T, dh]) in one pass."""
++        N, H, dh = self.N, self.H, self.dh
++        T = x.shape[2]
++        T2_ = x2.shape[2]
++        kern = _get_gather_kernel()
++        if kern is not None and x.is_cuda and x.is_contiguous() and x2.is_contiguous():
++            fn, triton = kern
++            NH = N * H
++            L = n_rows * dh
++            BLOCK = 1024
++            grid = (c * NH, triton.cdiv(L, BLOCK))
++            fn[grid](x, x2, idx, NH, L, T * dh, T2_ * dh, BLOCK=BLOCK, num_warps=4)
++            return
++        x2.view(nb, N, H, T2_, dh)[:c, :, :, :n_rows] = x.view(b, N, H, T, dh)[idx, :, :, :n_rows]
++
+     def _compact(self, st, cache, b, pool, nb, n_rows, forced):
+         import torch
+         idx = torch.nonzero(st["alive"], as_tuple=True)[0]
+@@ -573,18 +631,17 @@
+         g2, st2, cache2, T2 = self.bucket(nb, npool, forced)
+         if n_rows >= T2:
+             raise RuntimeError(f"KV capacity: bucket {nb} holds {T2} rows, need {n_rows}")
+-        fresh = self._new_state(nb)
++        fresh = self._fresh_state(nb)
+         for k, v in st2.items():
+-            v.copy_(fresh[k])
+-            v[:c] = st[k][idx]
+-        N, H, dh = self.N, self.H, self.dh
++            if c < nb:
++                v[c:].copy_(fresh[k][c:])
++            torch.index_select(st[k], 0, idx, out=v[:c]) if v[:c].is_contiguous() else v[:c].copy_(st[k][idx])
++        idx = idx.contiguous()
+         for a, a2 in zip(cache, cache2):
+             if a is None:
+                 continue
+             for x, x2 in zip(a, a2):
+-                T = x.shape[2]
+-                T2_ = x2.shape[2]
+-                x2.view(nb, N, H, T2_, dh)[:c, :, :, :n_rows] = x.view(b, N, H, T, dh)[idx, :, :, :n_rows]
++                self._gather_kv(x, x2, idx, b, nb, c, n_rows)
+         return g2, st2, cache2, T2, nb, npool
+ 
+     def _writeback(self, st):
+@@ -600,8 +657,8 @@
+         o = self.out
+         T = o["T_hat"][:B0]
+         f = torch.arange(self.h_cap + 1, device=self.dev)
+-        after = f.unsqueeze(0) > T.unsqueeze(1)                                  # [B0, h+1]
+-        end_pos = o["pos"][torch.arange(B0, device=self.dev), T]                   # [B0, E, 2]
++        after = f.unsqueeze(0) > T.unsqueeze(1)
++        end_pos = o["pos"][torch.arange(B0, device=self.dev), T]
+         o["pos"][:B0] = torch.where(after.view(B0, -1, 1, 1), end_pos.unsqueeze(1), o["pos"][:B0])
+         end_ph = o["phase"][torch.arange(B0, device=self.dev), T]
+         o["phase"][:B0] = torch.where(after, end_ph.unsqueeze(1), o["phase"][:B0])

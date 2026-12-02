@@ -1,0 +1,441 @@
+{
+ "stage": 3,
+ "model": "v7.9.0",
+ "smoke": true,
+ "env": {
+  "gpu": "NVIDIA H100 80GB HBM3",
+  "torch": "2.8.0+cu128",
+  "cuda": "12.8",
+  "load_s": 7.55,
+  "h_cap": 240,
+  "allow_tf32_default": false,
+  "mem_total_gb": 85.0,
+  "n_params": 23131968
+ },
+ "kernel": {
+  "M1000_n0": 0.0,
+  "M2600_n63": 0.00390625,
+  "M64_n127": 0.00390625,
+  "ok": true
+ },
+ "warmup_s": {
+  "unforced_1000": 4.32,
+  "forced_1000": 2.89
+ },
+ "n_graphs": 34,
+ "agree": [
+  {
+   "seed": 1,
+   "B": 64,
+   "identical_frac": 0.0,
+   "first_divergence_row_median": 1.0,
+   "T_mean": {
+    "fast": 58.53125,
+    "graph": 58.3125
+   },
+   "buckets": [
+    [
+     0,
+     64
+    ],
+    [
+     56,
+     32
+    ],
+    [
+     72,
+     16
+    ],
+    [
+     76,
+     8
+    ],
+    [
+     80,
+     4
+    ]
+   ]
+  },
+  {
+   "seed": 2,
+   "B": 64,
+   "identical_frac": 0.0,
+   "first_divergence_row_median": 1.0,
+   "T_mean": {
+    "fast": 56.0,
+    "graph": 53.375
+   },
+   "buckets": [
+    [
+     0,
+     64
+    ],
+    [
+     52,
+     32
+    ],
+    [
+     60,
+     16
+    ],
+    [
+     68,
+     8
+    ],
+    [
+     80,
+     4
+    ]
+   ]
+  }
+ ],
+ "checks": {
+  "route_true": {
+   "rows_checked_min": 25,
+   "max_pos_err": 1.52587890625e-05,
+   "tokens_equal": true,
+   "ok": true
+  },
+  "event_catch": {
+   "play": 0,
+   "event_at_30": true,
+   "threw_before": true,
+   "phase_legal": true,
+   "post_catch_after": true,
+   "T_gt_30": true,
+   "ok": true
+  },
+  "terminal": {
+   "ok": true
+  },
+  "leakage": {
+   "same_before": true,
+   "differs_after": true,
+   "ok": true
+  },
+  "branch": {
+   "n_long": 8,
+   "shared": null,
+   "identical": true,
+   "ok": true
+  },
+  "determinism": {
+   "ok": true
+  },
+  "finding_batch_dependence": {
+   "same_future_8_vs_64": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+   ],
+   "same_future_8_vs_512": [
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false
+   ]
+  },
+  "all_ok": true
+ },
+ "timing": {
+  "plays": [
+   {
+    "i": 49,
+    "wall_s": 2.1722,
+    "rows": 141,
+    "buckets": [
+     [
+      0,
+      1000
+     ],
+     [
+      52,
+      512
+     ],
+     [
+      68,
+      256
+     ],
+     [
+      76,
+      128
+     ],
+     [
+      88,
+      64
+     ],
+     [
+      96,
+      32
+     ],
+     [
+      100,
+      16
+     ],
+     [
+      108,
+      8
+     ],
+     [
+      112,
+      4
+     ]
+    ]
+   },
+   {
+    "i": 122,
+    "wall_s": 1.5873,
+    "rows": 110,
+    "buckets": [
+     [
+      0,
+      1000
+     ],
+     [
+      40,
+      512
+     ],
+     [
+      48,
+      256
+     ],
+     [
+      56,
+      128
+     ],
+     [
+      64,
+      64
+     ],
+     [
+      68,
+      32
+     ],
+     [
+      72,
+      16
+     ],
+     [
+      84,
+      8
+     ],
+     [
+      92,
+      4
+     ]
+    ]
+   }
+  ],
+  "wall_1000": {
+   "mean": 1.87975,
+   "p50": 1.87975,
+   "p90": 2.11371,
+   "max": 2.1722,
+   "min": 1.5873
+  }
+ },
+ "variants": [
+  {
+   "case": "route_true_snap",
+   "wall_s": [
+    1.7988,
+    1.7642
+   ],
+   "rows": 160,
+   "buckets": [
+    [
+     0,
+     1000
+    ],
+    [
+     40,
+     512
+    ],
+    [
+     48,
+     256
+    ],
+    [
+     56,
+     128
+    ],
+    [
+     64,
+     64
+    ],
+    [
+     72,
+     32
+    ],
+    [
+     80,
+     16
+    ],
+    [
+     88,
+     8
+    ],
+    [
+     112,
+     4
+    ]
+   ]
+  },
+  {
+   "case": "terminal_T30",
+   "wall_s": [
+    0.9029,
+    0.911
+   ],
+   "rows": 30,
+   "buckets": [
+    [
+     0,
+     1000
+    ]
+   ]
+  },
+  {
+   "case": "truth_hist20_route",
+   "wall_s": [
+    1.7206,
+    1.7775
+   ],
+   "rows": 121,
+   "buckets": [
+    [
+     0,
+     1000
+    ],
+    [
+     48,
+     512
+    ],
+    [
+     52,
+     256
+    ],
+    [
+     56,
+     128
+    ],
+    [
+     60,
+     64
+    ],
+    [
+     64,
+     32
+    ],
+    [
+     72,
+     16
+    ],
+    [
+     76,
+     8
+    ],
+    [
+     80,
+     4
+    ]
+   ]
+  }
+ ],
+ "peak_gb": 74.3,
+ "wall_s": 34.4,
+ "gate_dist": {
+  "ratio_limit": 1.25,
+  "all_pass": false,
+  "metrics": {
+   "term_tv": {
+    "floor_AB": 0.037,
+    "fast_AC": 0.038,
+    "fast_BC": 0.0415,
+    "ratio": 1.122,
+    "pass": true
+   },
+   "len_ks": {
+    "floor_AB": 0.0245,
+    "fast_AC": 0.027,
+    "fast_BC": 0.033,
+    "ratio": 1.347,
+    "pass": false
+   },
+   "len_mean_abs": {
+    "floor_AB": 0.453,
+    "fast_AC": 0.1955,
+    "fast_BC": 0.4325,
+    "ratio": 0.955,
+    "pass": true
+   },
+   "event_tv": {
+    "floor_AB": 0.02028,
+    "fast_AC": 0.01326,
+    "fast_BC": 0.01654,
+    "ratio": 0.815,
+    "pass": true
+   },
+   "events_per_rollout_abs": {
+    "floor_AB": 0.0105,
+    "fast_AC": 0.0255,
+    "fast_BC": 0.021,
+    "ratio": 2.429,
+    "pass": false
+   },
+   "pos_mean_yd_f10": {
+    "floor_AB": 0.0224,
+    "fast_AC": 0.01982,
+    "fast_BC": 0.01883,
+    "ratio": 0.885,
+    "pass": true
+   },
+   "pos_spread_abs_f10": {
+    "floor_AB": 0.02054,
+    "fast_AC": 0.01309,
+    "fast_BC": 0.01963,
+    "ratio": 0.956,
+    "pass": true
+   },
+   "pos_mean_yd_f20": {
+    "floor_AB": 0.07722,
+    "fast_AC": 0.07473,
+    "fast_BC": 0.08115,
+    "ratio": 1.051,
+    "pass": true
+   },
+   "pos_spread_abs_f20": {
+    "floor_AB": 0.05802,
+    "fast_AC": 0.05185,
+    "fast_BC": 0.05696,
+    "ratio": 0.982,
+    "pass": true
+   },
+   "pos_mean_yd_f40": {
+    "floor_AB": 0.24853,
+    "fast_AC": 0.26908,
+    "fast_BC": 0.23403,
+    "ratio": 1.083,
+    "pass": true
+   },
+   "pos_spread_abs_f40": {
+    "floor_AB": 0.16248,
+    "fast_AC": 0.14424,
+    "fast_BC": 0.15067,
+    "ratio": 0.927,
+    "pass": true
+   }
+  }
+ },
+ "lengths_vs_exact": null,
+ "wall_total_s": 50.4
+}

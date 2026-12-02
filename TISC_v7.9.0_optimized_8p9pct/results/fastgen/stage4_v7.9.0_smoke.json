@@ -1,0 +1,224 @@
+{
+ "stage": 4,
+ "model": "v7.9.0",
+ "smoke": true,
+ "runs": {
+  "2": {
+   "n_gpu": 2,
+   "shards": [
+    [
+     0,
+     500
+    ],
+    [
+     500,
+     1000
+    ]
+   ],
+   "ready": [
+    {
+     "ready": 0,
+     "env": {
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "torch": "2.8.0+cu128",
+      "cuda": "12.8",
+      "load_s": 119.92,
+      "h_cap": 240,
+      "allow_tf32_default": false,
+      "mem_total_gb": 85.0,
+      "n_params": 23131968
+     },
+     "load_compile_s": 282.0,
+     "warmup_s": [
+      90.5,
+      66.2
+     ],
+     "n_graphs": 30
+    },
+    {
+     "ready": 1,
+     "env": {
+      "gpu": "NVIDIA H100 80GB HBM3",
+      "torch": "2.8.0+cu128",
+      "cuda": "12.8",
+      "load_s": 1.14,
+      "h_cap": 240,
+      "allow_tf32_default": false,
+      "mem_total_gb": 85.0,
+      "n_params": 23131968
+     },
+     "load_compile_s": 159.0,
+     "warmup_s": [
+      88.6,
+      64.7
+     ],
+     "n_graphs": 30
+    }
+   ],
+   "startup_s": 449.5,
+   "plays": [
+    {
+     "i": 49,
+     "wall_s": 0.6582,
+     "gpu_s": [
+      0.6461,
+      0.62
+     ],
+     "rows": [
+      155,
+      126
+     ]
+    },
+    {
+     "i": 122,
+     "wall_s": 0.4185,
+     "gpu_s": [
+      0.4114,
+      0.3977
+     ],
+     "rows": [
+      95,
+      82
+     ]
+    }
+   ],
+   "wall_1000": {
+    "mean": 0.53835,
+    "p50": 0.53835,
+    "p90": 0.63423,
+    "max": 0.6582,
+    "min": 0.4185
+   },
+   "gpu_max_1000": {
+    "mean": 0.52875,
+    "p50": 0.52875,
+    "p90": 0.62263,
+    "max": 0.6461
+   },
+   "variants": [
+    {
+     "case": "route_true_snap",
+     "wall_s": [
+      0.4558,
+      0.4547
+     ],
+     "gpu_max_s": [
+      0.451,
+      0.4501
+     ]
+    },
+    {
+     "case": "terminal_T30",
+     "wall_s": [
+      0.2264,
+      0.2276
+     ],
+     "gpu_max_s": [
+      0.2219,
+      0.2219
+     ]
+    },
+    {
+     "case": "truth_hist20_route",
+     "wall_s": [
+      0.472,
+      0.4516
+     ],
+     "gpu_max_s": [
+      0.4651,
+      0.4449
+     ]
+    }
+   ],
+   "checks": null,
+   "total_s": 463.2,
+   "gate_dist": {
+    "ratio_limit": 1.25,
+    "all_pass": true,
+    "metrics": {
+     "term_tv": {
+      "floor_AB": 0.037,
+      "fast_AC": 0.024,
+      "fast_BC": 0.0365,
+      "ratio": 0.986,
+      "pass": true
+     },
+     "len_ks": {
+      "floor_AB": 0.0245,
+      "fast_AC": 0.0285,
+      "fast_BC": 0.024,
+      "ratio": 1.163,
+      "pass": true
+     },
+     "len_mean_abs": {
+      "floor_AB": 0.453,
+      "fast_AC": 0.12,
+      "fast_BC": 0.333,
+      "ratio": 0.735,
+      "pass": true
+     },
+     "event_tv": {
+      "floor_AB": 0.02028,
+      "fast_AC": 0.01603,
+      "fast_BC": 0.01085,
+      "ratio": 0.79,
+      "pass": true
+     },
+     "events_per_rollout_abs": {
+      "floor_AB": 0.0105,
+      "fast_AC": 0.012,
+      "fast_BC": 0.0085,
+      "ratio": 1.143,
+      "pass": true
+     },
+     "pos_mean_yd_f10": {
+      "floor_AB": 0.0224,
+      "fast_AC": 0.01935,
+      "fast_BC": 0.02108,
+      "ratio": 0.941,
+      "pass": true
+     },
+     "pos_spread_abs_f10": {
+      "floor_AB": 0.02054,
+      "fast_AC": 0.018,
+      "fast_BC": 0.02039,
+      "ratio": 0.993,
+      "pass": true
+     },
+     "pos_mean_yd_f20": {
+      "floor_AB": 0.07722,
+      "fast_AC": 0.06993,
+      "fast_BC": 0.08032,
+      "ratio": 1.04,
+      "pass": true
+     },
+     "pos_spread_abs_f20": {
+      "floor_AB": 0.05802,
+      "fast_AC": 0.04972,
+      "fast_BC": 0.05701,
+      "ratio": 0.982,
+      "pass": true
+     },
+     "pos_mean_yd_f40": {
+      "floor_AB": 0.24853,
+      "fast_AC": 0.21606,
+      "fast_BC": 0.23347,
+      "ratio": 0.939,
+      "pass": true
+     },
+     "pos_spread_abs_f40": {
+      "floor_AB": 0.16248,
+      "fast_AC": 0.10082,
+      "fast_BC": 0.13306,
+      "ratio": 0.819,
+      "pass": true
+     }
+    }
+   },
+   "length_vs_exact": {
+    "mean": -0.10650000000000048,
+    "se": 0.08000000000000185
+   }
+  }
+ }
+}
